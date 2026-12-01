@@ -12,6 +12,7 @@ pub mod parser;
 pub mod scanner;
 pub mod settings;
 pub mod simple_query;
+pub mod transition;
 pub mod visibility;
 pub mod workspace;
 
