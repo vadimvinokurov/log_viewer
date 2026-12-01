@@ -219,6 +219,7 @@ export default function App() {
               fileEpoch={state.fileEpoch}
               visibilityEpoch={state.visibilityEpoch}
               selection={state.selection}
+              transition={state.transition}
               // §12: the snapshot's pin list drives the context menu's §4
               // Pin/Unpin presence (evaluation lives in pins.ts).
               pins={state.visibility?.pins ?? []}

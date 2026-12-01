@@ -14,6 +14,7 @@ import { DEFAULT_COLUMN_WIDTHS } from "./columnWidths";
 import { LogTable, type LogTableHandle } from "./LogTable.tsx";
 import { EMPTY_SELECTION } from "./selection";
 import type { SelectionState } from "./selection";
+import type { TransitionFrame, TransitionFrameState } from "./state";
 
 // ---------------------------------------------------------------------------
 // IPC mock: deferred get_rows per call, recorded for manual resolution.
@@ -141,6 +142,31 @@ interface TablePropsPatch {
   fileEpoch?: number;
   visibilityEpoch?: number;
   selection?: SelectionState;
+  /** The transition slice (spec 2026-12-01-transition-frame): the console's
+   *  `transition` event lands as this prop; a bare epoch bump (absent/older
+   *  epoch) is the streaming fallback. */
+  transition?: TransitionFrameState | null;
+}
+
+/** A frame whose window covers [start, start + rows.length) of `seq`. */
+function frameState(
+  epoch: number,
+  seq: number[],
+  windowStart: number,
+  anchorIndex: number | null,
+  selection: number[] = [],
+): TransitionFrameState {
+  const rows = seq.slice(windowStart, windowStart + seq.length);
+  const frame: TransitionFrame = {
+    snapshot: { visibleCount: seq.length } as never,
+    window: {
+      anchorIndex,
+      windowStart,
+      rows: rows.map(aRawRow),
+      selection,
+    },
+  };
+  return { epoch, frame };
 }
 
 function mountTable(overrides?: TablePropsPatch): {
@@ -154,6 +180,7 @@ function mountTable(overrides?: TablePropsPatch): {
     fileEpoch: 1,
     visibilityEpoch: 1,
     selection: overrides?.selection ?? EMPTY_SELECTION,
+    transition: overrides?.transition ?? null,
   };
   const tableElement = (p: typeof props) =>
     createElement(LogTable, {
@@ -161,6 +188,7 @@ function mountTable(overrides?: TablePropsPatch): {
       fileEpoch: p.fileEpoch,
       visibilityEpoch: p.visibilityEpoch,
       selection: p.selection,
+      transition: p.transition ?? null,
       pins: [],
       columnWidths: DEFAULT_COLUMN_WIDTHS,
       onColumnSet: vi.fn(),
@@ -411,47 +439,48 @@ describe("LogTable through visibility bumps (task 3, design 2026-11-25-flicker)"
     expect(ref.current?.viewport()).toEqual(viewportBefore);
   });
 
-  it("5. anchor restore runs on equal-count composition change", async () => {
-    const { rerender, ref } = mountTable();
+  it("8. a fresh probe result replaces the stale stamp (stamp-aware overwrite)", async () => {
+    const { rerender, ref } = mountTable({
+      selection: { selected: [0], anchor: 0 },
+    });
     await act(async () => {
       resolveRequest(firstRequest(), chunkOf(1, CHUNK_ROWS));
     });
-    const start = h.requests.length;
+    // One visibility bump (fallback, no frame): the epoch-1 entries turn
+    // stale; the transition capture's lineAt probe re-resolves the selected
+    // row 0 with a 1-row get_rows.
     rerender({ visibilityEpoch: 2 });
-    // Probes only (chunk held in flight): the gate falls through to the
-    // binary search, whose probe count is ~log2(count) — not the skip.
-    await settleProbes((index) => index + 2);
-    const probes = h.requests.slice(start).filter((r) => r.limit === 1);
-    expect(probes.length).toBeGreaterThanOrEqual(10); // ceil(log2(1001)) = 10
-    await settleAll((index) => index + 2);
-    // The search resolved the anchor onto the nearest continuation: the new
-    // row at the resolved index carries line 2 (chunk index 0, lineFor 0+2).
-    expect(ref.current?.viewport()?.anchor?.line).toBe(2);
-  });
-
-  it("8. probed stale index holds fresh truth (stamp-aware overwrite)", async () => {
-    const { rerender, ref } = mountTable();
-    await act(async () => {
-      resolveRequest(firstRequest(), chunkOf(1, CHUNK_ROWS));
-    });
-    // One visibility bump; the gate probe (and the search it triggers, the
-    // anchor line moved) lands FRESH current-epoch entries at the probed
-    // indexes while the covering chunk request is still in flight.
-    rerender({ visibilityEpoch: 2 });
-    await settleProbes((index) => index + 2);
-    // The fresh entry must have replaced the stale stamp-1 one...
-    const before = h.requests.length;
-    rerender({ selection: { selected: [0], anchor: 0 } });
     const handle = ref.current;
     if (!handle) {
       throw new Error("harness: no LogTable handle");
     }
-    // ...so an epoch-gated read (copy -> resolveRows) serves it with no
-    // re-fetch. Under the pre-fix prev.has guard the probe result was
-    // discarded — copy paid a fresh get_rows for the same index repeatedly.
-    const text = await handle.copy("raw");
+    const cap = handle.transitionCapture();
+    const probe = h.requests.filter((r) => !r.resolved && r.limit === 1 && r.offset === 0).at(-1);
+    if (!probe) {
+      throw new Error("harness: no single-row probe request");
+    }
+    await act(async () => {
+      resolveRequest(probe, [aRawRow(2)]);
+    });
+    await act(async () => {});
+    const expected = {
+      first: { line: 2, offsetRows: 0 },
+      pivot: { line: 2, offsetRows: 0 },
+      viewportRows: VIEWPORT_ROWS,
+      overscanRows: 150,
+      selectedLines: [2],
+    };
+    expect(await cap).toEqual(expected);
+    // The fresh entry is stamped CURRENT (the probe result installed — the
+    // pre-fix prev.has guard discarded it): a SECOND capture (another
+    // consumer of the same gated read) serves it with NO re-fetch.
+    const before = h.requests.length;
+    let second: unknown = null;
+    await act(async () => {
+      second = await handle.transitionCapture();
+    });
+    expect(second).toEqual(expected);
     expect(h.requests.length).toBe(before);
-    expect(text).toBe("raw line 2");
   });
 
   it("6. copy mid-refetch returns the new sequence", async () => {
@@ -507,520 +536,221 @@ describe("LogTable through visibility bumps (task 3, design 2026-11-25-flicker)"
 });
 
 // ---------------------------------------------------------------------------
-// Owner repro 2026-12-01 (category-toggle jitter): with a selection pivot on
-// screen, a visibility change must keep the pivot line on its captured
-// viewport offset through EVERY intermediate paint of the transition. Today
-// the new sequence's chunks land at the old indexes while the anchor restore
-// is still probing, so the pivot row visibly swaps to foreign lines and then
-// the late scrollTop correction jerks the whole table.
+// Transition frame installs (spec 2026-12-01-transition-frame): the console
+// applied a `transition` event and re-rendered the table with the frame. The
+// install swaps rows + anchored scrollTop + selection atomically; a bare
+// epoch bump is the streaming fallback. Sequences reuse the task-3 style.
 // ---------------------------------------------------------------------------
 
-describe("visibility transition: the pivot never leaves its offset", () => {
-  const SEQ_A: number[] = Array.from({ length: 300 }, (_, i) => i + 1);
-  /** Toggle-off: the replication category hides every 4th line. PIVOT_LINE
-   *  (99) is not divisible by 4 — the pivot row survives the change. */
+describe("transition frame installs", () => {
+  // 600-row A / 450-row B: small enough to settle, big enough that the
+  // 150-overscan virtual range stays an exact, deterministic slice.
+  const SEQ_A: number[] = Array.from({ length: 600 }, (_, i) => i + 1);
   const SEQ_B: number[] = SEQ_A.filter((l) => l % 4 !== 0);
-  const PIVOT_INDEX = 98; // line 99 in SEQ_A
-  const PIVOT_LINE = 99;
-  /** PIVOT_LINE's 0-based SEQ_B index: lines 1..98 hold 24 multiples of 4. */
-  const PIVOT_B_INDEX = 98 - 24; // 74
-  const OFF_PX = 36; // pivot is the 3rd row of the viewport content
-  const SC0 = PIVOT_INDEX * 18 - OFF_PX; // 1728
+  const PIVOT_A_INDEX = 298; // line 299 (299 % 4 !== 0 — survives)
+  const PIVOT_B_INDEX = 298 - 74; // 74 multiples of 4 below line 299
+  const PIVOT_LINE = 299;
+  const OFF_PX = 27; // not divisible by ROW: pins px vs rounded rows
+  const SC0 = PIVOT_A_INDEX * 18 - OFF_PX;
 
-  const resolveFrom = (seq: number[], request: PendingRequest): void => {
-    resolveRequest(
-      request,
-      seq.slice(request.offset, request.offset + request.limit).map(aRawRow),
-    );
-  };
-
-  /** Painted rows as (painted top px, cell-line text), top from the
-   *  translateY transform (vi.start + header slack). */
-  function paintedRows(container: HTMLElement): { top: number; line: string }[] {
-    return Array.from(container.querySelectorAll(".row"), (el) => ({
-      top: Number(
-        /translateY\((-?\d+(?:\.\d+)?)px\)/.exec(
-          (el as HTMLElement).style.transform,
-        )?.[1] ?? "-1",
-      ),
-      line: el.querySelector(".cell-line")?.textContent ?? "",
-    }));
-  }
-
-  /** The cell-line painted at the captured content offset (the anchor's
-   *  offsetPx convention: painted top = index*ROW + header slack). */
-  function lineAtOffset(
-    container: HTMLElement,
-    scrollTop: number,
-    offPx: number,
-  ): string | null {
-    const topPx = scrollTop + offPx + 18;
-    const row = paintedRows(container).find((r) => Math.abs(r.top - topPx) < 0.5);
-    return row ? row.line : null;
-  }
-
-  it("keeps the pivot on its captured offset through every intermediate paint", async () => {
-    const { container, ref, rerender } = mountTable({
-      rowCount: SEQ_A.length,
-      selection: { selected: [PIVOT_INDEX], anchor: PIVOT_INDEX },
-    });
-    await act(async () => {
-      resolveRequest(firstRequest(), SEQ_A.map(aRawRow));
-    });
-    const scroll = container.querySelector(".table-scroll");
-    if (!(scroll instanceof HTMLElement)) {
-      throw new Error("harness: .table-scroll not found");
-    }
-    await act(async () => {
-      scroll.scrollTop = SC0;
-      scroll.dispatchEvent(new Event("scroll"));
-      ResizeObserverStub.notifyAll();
-      await new Promise((resolve) => setTimeout(resolve, 0));
-    });
-    // Baseline: the pivot paints at its captured offset.
-    expect(lineAtOffset(container, SC0, OFF_PX)).toBe(String(PIVOT_LINE));
-
-    // The console re-dispatches the (unchanged) selection once the rows are
-    // cached — that is what makes pivotLineRef read the pivot's line; at a
-    // mount-time selection the cache was still empty.
-    rerender({ selection: { selected: [PIVOT_INDEX], anchor: PIVOT_INDEX } });
-
-    // ---- toggle the replication category off (epoch 2) ----
-    rerender({ rowCount: SEQ_B.length, visibilityEpoch: 2 });
-
-    // 1. Before anything resolves, the stale-while-revalidate rows keep the
-    //    pivot exactly where it was.
-    expect(lineAtOffset(container, SC0, OFF_PX)).toBe(String(PIVOT_LINE));
-
-    // 2. The new sequence's covering chunk lands (probes still in flight):
-    //    the pivot must STILL be on its offset — no churn frame.
-    await act(async () => {
-      for (const r of h.requests.filter((x) => !x.resolved && x.limit > 1)) {
-        resolveFrom(SEQ_B, r);
-      }
-      await new Promise((resolve) => setTimeout(resolve, 0));
-    });
-    expect(lineAtOffset(container, SC0, OFF_PX)).toBe(String(PIVOT_LINE));
-
-    // 3. The anchor search's probes resolve and the restore repositions:
-    //    wherever the viewport stands NOW, the pivot line paints at its
-    //    captured offset in the same frame as the scroll write.
-    await act(async () => {
-      for (const r of h.requests.filter((x) => !x.resolved && x.limit === 1)) {
-        resolveFrom(SEQ_B, r);
-      }
-      await new Promise((resolve) => setTimeout(resolve, 0));
-    });
-    // The restore resolved the pivot's new index and wrote the anchored
-    // scrollTop — PIVOT_B_INDEX*18 - OFF_PX.
-    expect(scroll.scrollTop).toBe(PIVOT_B_INDEX * 18 - OFF_PX);
-    // The webview fires a scroll event for a programmatic write (jsdom does
-    // not) and the virtualizer re-ranges; wherever the viewport stands NOW,
-    // the pivot line paints at its captured offset.
-    await act(async () => {
-      scroll.dispatchEvent(new Event("scroll"));
-      ResizeObserverStub.notifyAll();
-      await new Promise((resolve) => setTimeout(resolve, 0));
-    });
-    expect(lineAtOffset(container, scroll.scrollTop, OFF_PX)).toBe(
-      String(PIVOT_LINE),
-    );
-
-    // 4. Settled: the anchored position holds at PIVOT_B_INDEX*18 - OFF_PX;
-    //    after the console's remap dispatch the live anchor reports the
-    //    pivot line.
-    for (let pass = 0; pass < 20; pass++) {
-      const pending = h.requests.filter((x) => !x.resolved);
-      if (pending.length === 0) {
-        break;
-      }
-      await act(async () => {
-        for (const r of pending) {
-          resolveFrom(SEQ_B, r);
-        }
-        await new Promise((resolve) => setTimeout(resolve, 0));
-      });
-    }
-    expect(scroll.scrollTop).toBe(PIVOT_B_INDEX * 18 - OFF_PX);
-    expect(lineAtOffset(container, scroll.scrollTop, OFF_PX)).toBe(
-      String(PIVOT_LINE),
-    );
-    rerender({ selection: { selected: [PIVOT_B_INDEX], anchor: PIVOT_B_INDEX } });
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 0));
-    });
-    expect(ref.current?.viewport()?.anchor?.line).toBe(PIVOT_LINE);
-  });
-
-  it("shrinking change: the frozen scroll geometry holds until the anchored swap", async () => {
-    // Owner repro 2026-12-01, step 2: with only ~1 visible row below the
-    // pivot, the OFF (shrinking) view cannot honor the captured offsetPx —
-    // the pivot line 299 is 2 rows from the end of SEQ_B. Live height
-    // shrink immediately after the bump would let the browser clamp
-    // scrollTop mid-freeze (a window jump to the unpainted tail); the
-    // frozen count must hold the geometry and flip together with scrollTop.
-    const PIVOT_LINE2 = 299; // 299 % 4 !== 0 — survives the filter
-    const PIVOT_A_INDEX = 298; // SEQ_A index of line 299
-    const PIVOT_B_INDEX2 = 298 - 74; // 224: 74 multiples of 4 below line 298
-    const SC2 = PIVOT_A_INDEX * 18 - OFF_PX; // 5328
-    const HEIGHT_A = `${SEQ_A.length * 18 + 18}px`;
-    const HEIGHT_B = `${SEQ_B.length * 18 + 18}px`;
-    // target = 224*18-36 = 3996 > max_new = 3978: clamped reposition.
-    const FINAL_SC = SEQ_B.length * 18 + 18 - 90;
-
-    const { container, ref, rerender } = mountTable({
+  async function mountPivot(): Promise<{
+    container: HTMLElement;
+    ref: React.RefObject<LogTableHandle | null>;
+    rerender: (patch: TablePropsPatch) => void;
+  }> {
+    const mount = mountTable({
       rowCount: SEQ_A.length,
       selection: { selected: [PIVOT_A_INDEX], anchor: PIVOT_A_INDEX },
     });
     await act(async () => {
       resolveRequest(firstRequest(), SEQ_A.map(aRawRow));
     });
-    const scroll = container.querySelector(".table-scroll");
+    const scroll = mount.container.querySelector(".table-scroll");
     if (!(scroll instanceof HTMLElement)) {
       throw new Error("harness: .table-scroll not found");
     }
     await act(async () => {
-      scroll.scrollTop = SC2;
+      scroll.scrollTop = SC0;
       scroll.dispatchEvent(new Event("scroll"));
       ResizeObserverStub.notifyAll();
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
-    expect(lineAtOffset(container, SC2, OFF_PX)).toBe(String(PIVOT_LINE2));
-    // Re-dispatch the selection with the cache populated (the console
-    // remap's job) so the pivot — not the top row — is the captured anchor.
-    rerender({ selection: { selected: [PIVOT_A_INDEX], anchor: PIVOT_A_INDEX } });
+    return mount;
+  }
 
-    // ---- toggle the replication category off (epoch 2) ----
-    rerender({ rowCount: SEQ_B.length, visibilityEpoch: 2 });
-    const inner = container.querySelector(".table-inner");
-    if (!(inner instanceof HTMLElement)) {
-      throw new Error("harness: .table-inner not found");
+  function findScroll(container: HTMLElement): HTMLElement {
+    const scroll = container.querySelector(".table-scroll");
+    if (!(scroll instanceof HTMLElement)) {
+      throw new Error("harness: .table-scroll not found");
     }
-    // 1. The scroll geometry is frozen at the pre-change size — no live
-    //    height shrink, so the browser has nothing to clamp mid-transition.
-    expect(inner.style.height).toBe(HEIGHT_A);
-    expect(lineAtOffset(container, SC2, OFF_PX)).toBe(String(PIVOT_LINE2));
+    return scroll;
+  }
 
-    // 2. The covering chunk lands: paint stays frozen, so does the height.
-    await act(async () => {
-      for (const r of h.requests.filter((x) => !x.resolved && x.limit > 1)) {
-        resolveFrom(SEQ_B, r);
-      }
-      await new Promise((resolve) => setTimeout(resolve, 0));
+  function band(container: HTMLElement): { top: number; line: string } | null {
+    const el = container.querySelector(".row.selected");
+    if (!(el instanceof HTMLElement)) {
+      return null;
+    }
+    return {
+      top: Number(
+        /translateY\((-?\d+(?:\.\d+)?)px\)/.exec(el.style.transform)?.[1] ?? "-1",
+      ),
+      line: el.querySelector(".cell-line")?.textContent ?? "",
+    };
+  }
+
+  /** The virtualizer's paint range for a given scroll offset (both overscans
+   *  inclusive; clamped to the count) -- the slice cellLines must equal. */
+  function paintRange(offset: number, count: number): [number, number] {
+    const start = Math.max(0, Math.floor(offset / 18) - 150);
+    const end = Math.min(count, Math.ceil((offset + 5 * 18) / 18) + 150);
+    return [start, end];
+  }
+
+  it("install_swaps_rows_scroll_selection_one_commit", async () => {
+    const { container, ref, rerender } = await mountPivot();
+    await ref.current?.transitionCapture();
+    rerender({
+      rowCount: SEQ_B.length,
+      visibilityEpoch: 2,
+      selection: { selected: [PIVOT_B_INDEX], anchor: PIVOT_B_INDEX },
+      transition: frameState(2, SEQ_B, 0, PIVOT_B_INDEX, [PIVOT_B_INDEX]),
     });
-    expect(inner.style.height).toBe(HEIGHT_A);
-    expect(lineAtOffset(container, SC2, OFF_PX)).toBe(String(PIVOT_LINE2));
-
-    // 3. The probes resolve: height + anchored (clamped) scrollTop swap in
-    //    one flush.
-    await act(async () => {
-      for (const r of h.requests.filter((x) => !x.resolved && x.limit === 1)) {
-        resolveFrom(SEQ_B, r);
-      }
-      await new Promise((resolve) => setTimeout(resolve, 0));
+    // No single-row probes: the install is self-contained (planner chunk
+    // refetches of the visible range are legit, idempotent same-epoch).
+    expect(h.requests.filter((r) => r.limit === 1).length).toBe(0);
+    // The pivoted geometry landed in the SAME commit: exact px scrollTop...
+    const scroll = findScroll(container);
+    expect(scroll.scrollTop).toBe(PIVOT_B_INDEX * 18 - OFF_PX);
+    // ...the band on the pivot's line at its new index...
+    expect(band(container)).toEqual({
+      top: PIVOT_B_INDEX * 18 + 18,
+      line: String(PIVOT_LINE),
     });
-    expect(scroll.scrollTop).toBe(FINAL_SC);
-    expect(inner.style.height).toBe(HEIGHT_B);
-
-    // 4. Re-ranged: the pivot paints at its clamped offset (54px content
-    //    offset — the view cannot honor the captured 36px near the end).
+    // ...and the viewport anchor reporting the frame's anchor.
+    expect(ref.current?.viewport()?.anchor).toEqual({
+      index: PIVOT_B_INDEX,
+      line: PIVOT_LINE,
+    });
+    // jsdom does not fire scroll events for a programmatic write; after the
+    // (webview-automatic) scroll notification the painted slice is exactly
+    // the virtual range over the frame's rows.
     await act(async () => {
       scroll.dispatchEvent(new Event("scroll"));
       ResizeObserverStub.notifyAll();
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
-    expect(lineAtOffset(container, FINAL_SC, 54)).toBe(String(PIVOT_LINE2));
-    rerender({ selection: { selected: [PIVOT_B_INDEX2], anchor: PIVOT_B_INDEX2 } });
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 0));
-    });
-    expect(ref.current?.viewport()?.anchor?.line).toBe(PIVOT_LINE2);
+    const [from, to] = paintRange(scroll.scrollTop, SEQ_B.length);
+    expect(cellLines(container)).toEqual(SEQ_B.slice(from, to).map(String));
   });
 
-  it("growing change: the anchored scrollTop write lands on the NEW geometry", async () => {
-    // The flip side of the geometry freeze: with the sequence GROWING the
-    // frozen height is SMALLER than the anchored target, so a scrollTop
-    // write that happens before the count flip is clamped by the webview's
-    // old scroll range — the selected row never reaches its captured offset.
-    // jsdom does not clamp, so the observable is the geometry AT the write:
-    // inner height must already be the post-change size.
-    const START = SEQ_B; // 225 rows (the %4-filtered view)
-    const GROWN = SEQ_A; // 300 rows
-    const GROW_LINE = 293; // 293 % 4 !== 0 — survives both ways
-    const GROW_B_INDEX = 219; // 292 - 73 multiples of 4 below line 292
-    const GROW_A_INDEX = 292;
-    const SC3 = GROW_B_INDEX * 18 - OFF_PX; // 3906 < max_B = 3978
-    const TARGET = GROW_A_INDEX * 18 - OFF_PX; // 5220
-    const HEIGHT_B2 = `${START.length * 18 + 18}px`; // 4068px
-    const HEIGHT_A2 = `${GROWN.length * 18 + 18}px`; // 5418px
-    const writes: { v: number; h: string }[] = [];
+  it("install_uses_captured_px_not_rounded_rows", async () => {
+    const { container, rerender, ref } = await mountPivot();
+    await ref.current?.transitionCapture();
+    rerender({
+      rowCount: SEQ_B.length,
+      visibilityEpoch: 2,
+      transition: frameState(2, SEQ_B, 0, PIVOT_B_INDEX),
+    });
+    // 27px capture: Math.round(27/18) = 2 rows = 36px on the wire — the
+    // install must use the exact px (a rows-based scroll drifts 9px).
+    expect(findScroll(container).scrollTop).toBe(PIVOT_B_INDEX * 18 - 27);
+    void ref;
+  });
 
-    const { container, ref, rerender } = mountTable({
-      rowCount: START.length,
-      selection: { selected: [GROW_B_INDEX], anchor: GROW_B_INDEX },
+  it("install_bottom_anchor_past_end", async () => {
+    const { container, rerender } = await mountPivot();
+    const windowStart = SEQ_B.length - (VIEWPORT_ROWS + 150);
+    rerender({
+      rowCount: SEQ_B.length,
+      visibilityEpoch: 2,
+      selection: { selected: [], anchor: null },
+      transition: frameState(2, SEQ_B, windowStart, null),
     });
+    const scroll = findScroll(container);
+    // null anchor: bottom-aligned — scrollTop at the clamped maximum.
+    const max = SEQ_B.length * 18 + 18 - VIEWPORT_ROWS * 18;
+    expect(scroll.scrollTop).toBe(max);
     await act(async () => {
-      resolveRequest(firstRequest(), START.map(aRawRow));
-    });
-    const scroll = container.querySelector(".table-scroll");
-    const inner = container.querySelector(".table-inner");
-    if (!(scroll instanceof HTMLElement) || !(inner instanceof HTMLElement)) {
-      throw new Error("harness: .table-scroll/.table-inner not found");
-    }
-    let real = SC3;
-    Object.defineProperty(scroll, "scrollTop", {
-      configurable: true,
-      get: () => real,
-      set(v: number) {
-        if (v === real) return;
-        real = v;
-        writes.push({ v, h: inner.style.height });
-      },
-    });
-    await act(async () => {
-      scroll.scrollTop = SC3;
       scroll.dispatchEvent(new Event("scroll"));
       ResizeObserverStub.notifyAll();
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
-    expect(lineAtOffset(container, SC3, OFF_PX)).toBe(String(GROW_LINE));
-    rerender({ selection: { selected: [GROW_B_INDEX], anchor: GROW_B_INDEX } });
+    // Semantic: no stale line survives, the view end is the sequence end.
+    const lines = cellLines(container).filter((t) => t !== "");
+    expect(lines.every((t) => SEQ_B.includes(Number(t)))).toBe(true);
+    expect(lines[lines.length - 1]).toBe(String(SEQ_B[SEQ_B.length - 1]));
+  });
 
-    // ---- toggle the replication category ON (epoch 2): 225 -> 300 rows ----
-    rerender({ rowCount: GROWN.length, visibilityEpoch: 2 });
+  it("stale_epoch_never_painted", async () => {
+    const { container, rerender } = await mountPivot();
+    // A fallback epoch first: streaming chunks land foreign rows at the
+    // old indexes (the long-lived souce of the 2026-12-01 mixed frames).
+    rerender({ rowCount: SEQ_B.length, visibilityEpoch: 2 });
     await act(async () => {
-      for (const r of h.requests.filter((x) => !x.resolved && x.limit > 1)) {
-        resolveFrom(GROWN, r);
-      }
-      await new Promise((resolve) => setTimeout(resolve, 0));
+      await settleAll((index) => 4000 + index + 1);
     });
-    await act(async () => {
-      for (const r of h.requests.filter((x) => !x.resolved && x.limit === 1)) {
-        resolveFrom(GROWN, r);
-      }
-      await new Promise((resolve) => setTimeout(resolve, 0));
-    });
-    // The anchored write: its value is the captured offset's target and the
-    // geometry AT the write is already the grown one (in a real webview the
-    // old smaller range would clamp an earlier write).
-    const write = writes.find((w) => w.v === TARGET);
-    expect(write).toBeDefined();
-    expect(write?.h).toBe(HEIGHT_A2);
+    // The soup is visibly there (the 2026-12-01 round-3 state).
     expect(
-      writes.find((w) => w.v === TARGET && w.h === HEIGHT_B2),
-    ).toBeUndefined();
-    // Settled: the selected row is exactly on its captured offset.
+      cellLines(container).some((t) => t !== "" && Number(t) > 4000),
+    ).toBe(true);
+    // The frame install must REPLACE the map wholesale.
+    rerender({
+      rowCount: SEQ_B.length,
+      visibilityEpoch: 3,
+      selection: { selected: [PIVOT_B_INDEX], anchor: PIVOT_B_INDEX },
+      transition: frameState(3, SEQ_B, 0, PIVOT_B_INDEX),
+    });
+    const scroll = findScroll(container);
     await act(async () => {
       scroll.dispatchEvent(new Event("scroll"));
       ResizeObserverStub.notifyAll();
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
-    expect(inner.style.height).toBe(HEIGHT_A2);
-    expect(scroll.scrollTop).toBe(TARGET);
-    expect(lineAtOffset(container, TARGET, OFF_PX)).toBe(String(GROW_LINE));
-    rerender({ selection: { selected: [GROW_A_INDEX], anchor: GROW_A_INDEX } });
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 0));
-    });
-    expect(ref.current?.viewport()?.anchor?.line).toBe(GROW_LINE);
+    const [from, to] = paintRange(scroll.scrollTop, SEQ_B.length);
+    // No 4000-line can survive at an in-window index.
+    expect(cellLines(container)).toEqual(SEQ_B.slice(from, to).map(String));
   });
 
-  it("mid-freeze remap: the band stays on the painted (frozen) selection until the flip", async () => {
-    // Owner repro 2026-12-01 (screenshots 20.44.2x): the console's
-    // selection-remap dispatch (§4 qt7.3) lands AFTER the visibility bump's
-    // freeze has installed — the painted rows are still the PRE-change
-    // snapshot while the selection indexes are already the remapped
-    // (new-sequence) ones. Painting the band from the live selection over
-    // the frozen content detaches it from the selected row (the blink)
-    // until the flip. The painted selection must be captured with the
-    // freeze, like the painted rows and spans.
-    function selectedBand(): { top: number; line: string } | null {
-      const el = container.querySelector(".row.selected");
-      if (!(el instanceof HTMLElement)) {
-        return null;
-      }
-      const top = Number(
-        /translateY\((-?\d+(?:\.\d+)?)px\)/.exec(el.style.transform)?.[1] ??
-          "-1",
-      );
-      return { top, line: el.querySelector(".cell-line")?.textContent ?? "" };
-    }
-    const { container, ref, rerender } = mountTable({
-      rowCount: SEQ_A.length,
-      selection: { selected: [PIVOT_INDEX], anchor: PIVOT_INDEX },
-    });
+  it("fallback_epoch_refills_in_place", async () => {
+    const { container, rerender } = await mountPivot();
+    const scroll = findScroll(container);
+    const sc = scroll.scrollTop;
+    rerender({ rowCount: SEQ_A.length, visibilityEpoch: 2 });
     await act(async () => {
-      resolveRequest(firstRequest(), SEQ_A.map(aRawRow));
+      await settleAll((index) => index + 2);
     });
-    const scroll = container.querySelector(".table-scroll");
-    if (!(scroll instanceof HTMLElement)) {
-      throw new Error("harness: .table-scroll not found");
-    }
-    await act(async () => {
-      scroll.scrollTop = SC0;
-      scroll.dispatchEvent(new Event("scroll"));
-      ResizeObserverStub.notifyAll();
-      await new Promise((resolve) => setTimeout(resolve, 0));
-    });
-    // Baseline: the band is on the pivot line at its old index.
-    expect(selectedBand()).toEqual({
-      top: PIVOT_INDEX * 18 + 18,
-      line: String(PIVOT_LINE),
-    });
-    // Recapture the pivot line (the console's rerender with a cached view).
-    rerender({ selection: { selected: [PIVOT_INDEX], anchor: PIVOT_INDEX } });
-
-    // ---- toggle the replication category off (epoch 2) ----
-    rerender({ rowCount: SEQ_B.length, visibilityEpoch: 2 });
-    // The console's remap dispatch lands while the freeze still serves the
-    // pre-change rows: the band must hold on the pivot's painted position.
-    rerender({ selection: { selected: [PIVOT_B_INDEX], anchor: PIVOT_B_INDEX } });
-    expect(selectedBand()).toEqual({
-      top: PIVOT_INDEX * 18 + 18,
-      line: String(PIVOT_LINE),
-    });
-
-    // Chunk lands under the freeze: the band still holds (frozen paint).
-    await act(async () => {
-      for (const r of h.requests.filter((x) => !x.resolved && x.limit > 1)) {
-        resolveFrom(SEQ_B, r);
-      }
-      await new Promise((resolve) => setTimeout(resolve, 0));
-    });
-    expect(selectedBand()).toEqual({
-      top: PIVOT_INDEX * 18 + 18,
-      line: String(PIVOT_LINE),
-    });
-
-    // Probes resolve: the flip. Fresh content + the remapped selection —
-    // the band lands on the pivot at its NEW anchored position.
-    await act(async () => {
-      for (const r of h.requests.filter((x) => !x.resolved && x.limit === 1)) {
-        resolveFrom(SEQ_B, r);
-      }
-      await new Promise((resolve) => setTimeout(resolve, 0));
-    });
-    expect(scroll.scrollTop).toBe(PIVOT_B_INDEX * 18 - OFF_PX);
-    for (let pass = 0; pass < 20; pass++) {
-      const pending = h.requests.filter((x) => !x.resolved);
-      if (pending.length === 0) {
-        break;
-      }
-      await act(async () => {
-        scroll.dispatchEvent(new Event("scroll"));
-        ResizeObserverStub.notifyAll();
-        for (const r of pending) {
-          resolveFrom(SEQ_B, r);
-        }
-        await new Promise((resolve) => setTimeout(resolve, 0));
-      });
-    }
-    await act(async () => {
-      scroll.dispatchEvent(new Event("scroll"));
-      ResizeObserverStub.notifyAll();
-      await new Promise((resolve) => setTimeout(resolve, 0));
-    });
-    expect(selectedBand()).toEqual({
-      top: PIVOT_B_INDEX * 18 + 18,
-      line: String(PIVOT_LINE),
-    });
-    expect(ref.current?.viewport()?.anchor?.line).toBe(PIVOT_LINE);
+    // No frame: scrollTop untouched, streaming refill only.
+    expect(scroll.scrollTop).toBe(sc);
+    const [from, to] = paintRange(sc, SEQ_A.length);
+    expect(cellLines(container)).toEqual(
+      Array.from({ length: to - from }, (_, i) => String(from + i + 2)),
+    );
   });
 
-  it("post-flip race: the band follows the pivot line even before the remap lands", async () => {
-    // Owner repro 2026-12-01 round 2 (screenshots 22.48.2x): on a SHRINKING
-    // change the flip wins the console's remap race — the anchor restore
-    // resolves faster than the remap's index probes, so the new content
-    // paints while the selection still holds the OLD-sequence indexes. The
-    // band then sits on the old index (offscreen or a foreign row) until
-    // the remap dispatch lands — the band visibly blinks. The pivot's
-    // line_no, tracked in pivotLineRef, must paint the band on the actual
-    // row wherever it appears: line identity survives every re-keying.
-    function selectedBand(): { top: number; line: string } | null {
-      const el = container.querySelector(".row.selected");
-      if (!(el instanceof HTMLElement)) {
-        return null;
-      }
-      const top = Number(
-        /translateY\((-?\d+(?:\.\d+)?)px\)/.exec(el.style.transform)?.[1] ??
-          "-1",
-      );
-      return { top, line: el.querySelector(".cell-line")?.textContent ?? "" };
-    }
-    const { container, ref, rerender } = mountTable({
-      rowCount: SEQ_A.length,
-      selection: { selected: [PIVOT_INDEX], anchor: PIVOT_INDEX },
+  it("band_lands_on_frame_selection_wherever_the_pivot_is", async () => {
+    const { container, rerender } = await mountPivot();
+    const index = 80; // inside the window at 60
+    rerender({
+      rowCount: SEQ_B.length,
+      visibilityEpoch: 2,
+      selection: { selected: [index], anchor: index },
+      transition: frameState(2, SEQ_B, 60, index, [index]),
     });
-    await act(async () => {
-      resolveRequest(firstRequest(), SEQ_A.map(aRawRow));
-    });
-    const scroll = container.querySelector(".table-scroll");
-    if (!(scroll instanceof HTMLElement)) {
-      throw new Error("harness: .table-scroll not found");
-    }
-    await act(async () => {
-      scroll.scrollTop = SC0;
-      scroll.dispatchEvent(new Event("scroll"));
-      ResizeObserverStub.notifyAll();
-      await new Promise((resolve) => setTimeout(resolve, 0));
-    });
-    expect(selectedBand()).toEqual({
-      top: PIVOT_INDEX * 18 + 18,
-      line: String(PIVOT_LINE),
-    });
-    rerender({ selection: { selected: [PIVOT_INDEX], anchor: PIVOT_INDEX } });
-
-    // ---- toggle the replication category off (epoch 2) ----
-    rerender({ rowCount: SEQ_B.length, visibilityEpoch: 2 });
-    // Chunks AND probes resolve (the restore wins the race): the flip lands
-    // on the new geometry while the selection STILL holds the old indexes.
-    await act(async () => {
-      scroll.dispatchEvent(new Event("scroll"));
-      ResizeObserverStub.notifyAll();
-      for (const r of h.requests.filter((x) => !x.resolved)) {
-        resolveFrom(SEQ_B, r);
-      }
-      await new Promise((resolve) => setTimeout(resolve, 0));
-    });
-    for (let pass = 0; pass < 20; pass++) {
-      const pending = h.requests.filter((x) => !x.resolved);
-      if (pending.length === 0) {
-        break;
-      }
-      await act(async () => {
-        scroll.dispatchEvent(new Event("scroll"));
-        ResizeObserverStub.notifyAll();
-        for (const r of pending) {
-          resolveFrom(SEQ_B, r);
-        }
-        await new Promise((resolve) => setTimeout(resolve, 0));
-      });
-    }
-    expect(scroll.scrollTop).toBe(PIVOT_B_INDEX * 18 - OFF_PX);
-
-    // THE RACE WINDOW: fresh content, old indexes. The band must sit on the
-    // pivot's line wherever it is painted — the fresh row at the pivot's
-    // OLD index carries a foreign line today (RED).
+    // jsdom needs the (webview-automatic) scroll notification for the
+    // programmatic scrollTop write before the row is re-ranged into view.
+    const scroll = findScroll(container);
     await act(async () => {
       scroll.dispatchEvent(new Event("scroll"));
       ResizeObserverStub.notifyAll();
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
-    expect(selectedBand()).toEqual({
-      top: PIVOT_B_INDEX * 18 + 18,
-      line: String(PIVOT_LINE),
+    // Index <-> SEQ_B is absolute: the frame's rows carry the sequence's
+    // rows for indexes [windowStart..], so index 80 = SEQ_B[80], not
+    // SEQ_B[80 - 60].
+    expect(band(container)).toEqual({
+      top: index * 18 + 18,
+      line: String(SEQ_B[index]),
     });
-
-    // The remap dispatch finally lands: the band holds, and the viewport
-    // anchor re-resolves the pivot (the remap's index is authoritative).
-    rerender({ selection: { selected: [PIVOT_B_INDEX], anchor: PIVOT_B_INDEX } });
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 0));
-    });
-    expect(selectedBand()).toEqual({
-      top: PIVOT_B_INDEX * 18 + 18,
-      line: String(PIVOT_LINE),
-    });
-    expect(ref.current?.viewport()?.anchor?.line).toBe(PIVOT_LINE);
   });
 });

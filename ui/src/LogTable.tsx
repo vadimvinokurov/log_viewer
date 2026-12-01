@@ -16,22 +16,18 @@ import {
 } from "./table";
 import { missingRanges, messageCopyText, rawCopyText } from "./selection";
 import type { SelectionState } from "./selection";
-import type { TransitionCapture } from "./uiConsole";
 import type { PinItem } from "./pins";
 import { pinMenuState } from "./pins";
-import type { ContextMenuProps } from "./ContextMenu";
-import { ContextMenu } from "./ContextMenu";
+import { ContextMenu, type ContextMenuProps } from "./ContextMenu";
 import { ipc } from "./ipcClient";
 import { console_ } from "./uiConsole";
-import type { CopyMode } from "./uiConsole";
+import type { CopyMode, TransitionCapture } from "./uiConsole";
+import type { TransitionFrameState } from "./state";
 import { overlaySegments, type HighlightSpan } from "./highlights";
 import {
   ROW_HEIGHT_PX,
-  anchorForChange,
   anchorScrollTop,
-  anchorUnchanged,
   resolveLineIndex,
-  type Anchor,
   type ViewportInfo,
 } from "./viewportAnchoring";
 import {
@@ -81,6 +77,11 @@ interface Props {
   /** USER column widths (design 2026-11-25-column-resize); the effective
    *  Message width is computed here from the measured viewport. */
   columnWidths: ColumnWidths;
+  /** The applied transition slice (spec 2026-12-01-transition-frame): the
+   *  console's `transition` event carries the backend's composed frame. The
+   *  install effect swaps rows + scrollTop atomically on the epoch bump; a
+   *  null/older slice is the streaming fallback (planner reset only). */
+  transition: TransitionFrameState | null;
   /** Drag on a header border: set one column's user width (live resize). */
   onColumnSet(key: ColumnKey, px: number): void;
   /** Drag end: persist the widths fire-and-forget. */
@@ -98,7 +99,7 @@ interface Props {
  * from the design tokens. Selection/context menu/copy land in qt7.2.
  */
 export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
-  { rowCount, fileEpoch, visibilityEpoch, selection, pins, columnWidths, onColumnSet, onColumnCommit, onColumnReset, onRowClick },
+  { rowCount, fileEpoch, visibilityEpoch, selection, transition, pins, columnWidths, onColumnSet, onColumnCommit, onColumnReset, onRowClick },
   ref,
 ) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -124,58 +125,19 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
   useLayoutEffect(() => {
     rowsRef.current = rows;
   }, [rows]);
-  // Live anchor: identity and captured offset of the anchor row for the next
-  // visibility change — the first visible row, or the selection pivot while
-  // it is on screen (§4/§7, 2026-11-25 revision: the selected row must not
-  // shift when filters/categories change).
-  interface LiveAnchor {
-    index: number;
-    anchor: Anchor;
-  }
-  const anchorRef = useRef<LiveAnchor | null>(null);
-  // The pivot's 1-based line at selection time (§7 remap input): file line
-  // numbers survive every visibility change, so this stays valid even while
-  // the rows cache refills mid-mutation — the capture reads the pivot line
-  // from here instead of a possibly-stale pivot INDEX.
-  const pivotLineRef = useRef<number | null>(null);
-  // Supersedes in-flight pivot-line probes (see the capture below).
-  const pivotCaptureSeqRef = useRef(0);
-  useLayoutEffect(() => {
-    const pivot = selection.anchor;
-    // Gated read (stale entries read as line null); the cache is emptied at
-    // every epoch bump today, so the gate matters only for refill races.
-    pivotLineRef.current =
-      pivot === null
-        ? null
-        : ChunkPlanner.currentStamped(
-              rowsRef.current,
-              pivot,
-              epochsRef.current.visibility,
-            )?.row.line_no ?? null;
-    // Mid-remap capture race (owner repro 2026-12-01): the console's
-    // selection-remap dispatch addresses the NEW sequence while the cache
-    // still holds the old epoch — the gated read misses and a null pivot
-    // line would degrade the NEXT change's anchor to the top row. The remap
-    // derives the anchor index from the pivot line against the backend's
-    // already-mutated sequence, so a 1-row probe at the remapped index
-    // re-derives the same line. Only for a painted view (non-empty cache):
-    // a mount-time capture over an empty cache keeps the plain null (no
-    // probe) — the console's post-load re-dispatch recaptures it. A
-    // superseding capture invalidates the probe.
-    if (pivot !== null && pivotLineRef.current === null && rowsRef.current.size > 0) {
-      const seq = ++pivotCaptureSeqRef.current;
-      void lineAt(pivot).then((line) => {
-        if (seq === pivotCaptureSeqRef.current && line !== null) {
-          pivotLineRef.current = line;
-        }
-      });
-    } else {
-      pivotCaptureSeqRef.current += 1;
-    }
-    // lineAt is a stable []-useCallback declared below; it must not re-run
-    // the capture on its own.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selection]);
+  // The applied transition slice + its px capture; the install effect below
+  // keyed [visibilityEpoch] swaps rows+scrollTop atomically (spec
+  // 2026-12-01-transition-frame). No local anchor/recapture machinery: the
+  // capture reads the live viewport facts, the install applies the backend's
+  // frame.
+  const capturePxRef = useRef<{ first: number | null; pivot: number | null }>({
+    first: null,
+    pivot: null,
+  });
+  // The installed frame's anchor (viewport() reports it; null without any
+  // applied frame yet).
+  const appliedAnchorRef = useRef<{ index: number; line: number } | null>(null);
+
   // Current epoch pair in a ref: the in-flight fetch loop cannot read the
   // effect closure for the freshest value once a newer effect has re-run.
   const epochsRef = useRef({ file: fileEpoch, visibility: visibilityEpoch });
@@ -186,17 +148,8 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
   // no menu; selection is non-empty when the menu fires its commands).
   const [menuPos, setMenuPos] = useState<{ x: number; y: number } | null>(null);
 
-  // The frozen scroll geometry (owner repro 2026-12-01, OFF-toggle jitter):
-  // during the freeze the virtualizer keeps the PRE-change count. A live
-  // shrink of the inner height lets the webview clamp scrollTop at the bump
-  // itself — the window jumps to the unpainted tail of the file and the
-  // late anchored write jumps again. Frozen geometry means nothing to clamp;
-  // at the unfreeze flip the count and the anchored (clamped) scrollTop land
-  // in one synchronous block — one honest reposition.
-  const [displayCount, setDisplayCount] = useState(rowCount);
-
   const virtualizer = useVirtualizer({
-    count: displayCount,
+    count: rowCount,
     getScrollElement: () => scrollRef.current,
     estimateSize: () => ROW_HEIGHT_PX,
     // Wide overscan (owner 2026-12-01: visible blank bands while scrubbing
@@ -255,21 +208,15 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
   useLayoutEffect(() => {
     plannerRef.current.reset();
     rowsRef.current = new Map(); // mirror cleared in the same flush: a probe
-    // started by the anchor restore below must not read the old sequence.
-    // A running painted-freeze ends too: a new file repaints from blank, and
-    // the frozen scroll geometry returns to the new file's count.
-    frozenRef.current = false;
-    transitionIdRef.current += 1;
-    setDisplayCount(rowCount);
-    setFrozenRows(null);
-    setFrozenSpans(null);
-    setFrozenSelection(null);
+    // must not read the old sequence. A new file repaints from blank (no
+    // frame of the old file applies).
+    appliedAnchorRef.current = null;
+    capturePxRef.current = { first: null, pivot: null };
     setRows(new Map());
     setSpans(new Map());
     inFlightRef.current = false;
     setMenuPos(null);
     // A new file starts at the top and has no usable anchor (§2/§4).
-    anchorRef.current = null;
     if (scrollRef.current && scrollRef.current.scrollTop !== 0) {
       scrollRef.current.scrollTop = 0;
     }
@@ -278,293 +225,70 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [fileEpoch]);
 
-  // Visibility change (§7): get_rows indexes the visible sequence, so the
-  // chunk cache is invalidated and the anchor step below repositions the
-  // viewport. The signal is an epoch, not rowCount: equal-count changes must
-  // still refill. The maps are NOT wiped (design 2026-11-25-flicker):
-  // painted entries of the previous epoch keep the on-screen cells rendered
-  // while the fresh chunks load (stale-while-revalidate) — current-truth
-  // readers gate on the stamp, and each landed chunk overwrites exactly its
-  // index range with the new sequence's rows.
+  // Visibility change (§7): one install effect owns the whole bump (spec
+  // 2026-12-01-transition-frame). With a frame (the console's `transition`
+  // event, same epoch): REPLACE the rows/spans maps wholesale — no entry of
+  // a past epoch can ever paint at an in-window index (the 2026-12-01
+  // mixed-frame soup is impossible by construction) — and write the anchored
+  // scrollTop pre-paint; the rowCount prop is already the new count in this
+  // commit, so nothing clamps mid-air. Without a frame (null capture — no
+  // mounted viewport, or a file reload between epochs): planner reset only;
+  // the streaming refill applies, scrollTop untouched (stale-while-
+  // revalidate keeps the painted cells until chunks land, exactly as before).
   useLayoutEffect(() => {
+    const slice =
+      transition !== null && transition.epoch === visibilityEpoch
+        ? transition
+        : null;
+    if (slice === null || slice.frame.window === null) {
+      plannerRef.current.reset();
+      inFlightRef.current = false;
+      return;
+    }
+    const win = slice.frame.window;
+    const stamped = new Map<number, StampedRow>();
+    const nextSpans = new Map<number, HighlightSpan[]>();
+    win.rows.forEach((row, offset) => {
+      stamped.set(win.windowStart + offset, {
+        row,
+        epoch: visibilityEpoch,
+      });
+      nextSpans.set(win.windowStart + offset, row.spans ?? []);
+    });
+    // The mirror is current before any same-commit reader (probes/copy).
+    rowsRef.current = stamped;
     plannerRef.current.reset();
     inFlightRef.current = false;
-  }, [visibilityEpoch]);
-
-  // Painted freeze (owner repro 2026-12-01, category-toggle jitter): while a
-  // visibility transition runs, the painted cells serve a SNAPSHOT of the
-  // pre-change maps. New-sequence chunks and anchor-search probes keep
-  // landing into the live maps below, but nothing re-keys the viewport:
-  // without the snapshot the landed chunks repaint foreign lines at the old
-  // indexes before the anchor restore corrects scrollTop (each repaint one
-  // visual jerk, repeated on every rapid toggle). The flip back to the live
-  // maps happens in the restore's continuation, in the same synchronous
-  // block as its scrollTop write — one atomic swap. No captured anchor or an
-  // emptied viewport means nothing can be corrected and no moment is safer
-  // than another: no freeze, the pre-fix streaming applies. The freeze
-  // survives superseding bumps (rapid re-toggles share one snapshot; a
-  // mid-chain flip would re-create exactly the churn it removes).
-  const [frozenRows, setFrozenRows] = useState<Map<number, StampedRow> | null>(
-    null,
-  );
-  const [frozenSpans, setFrozenSpans] = useState<
-    Map<number, HighlightSpan[]> | null
-  >(null);
-  // The freeze-time selection (owner repro 2026-12-01: selection-band
-  // blink): the console's selection-remap dispatch lands AFTER the bump's
-  // freeze has installed, so the live selection indexes address the NEW
-  // sequence while the painted cells are still the PRE-change snapshot.
-  // Painting the band from the live selection over the frozen content
-  // detaches it from the selected row (owner 2026-12-01 screenshots). The
-  // painted selection is captured with the painted rows and spans: painted
-  // content and painted selected-ness swap atomically at the flip.
-  const [frozenSelection, setFrozenSelection] = useState<SelectionState | null>(
-    null,
-  );
-  const frozenRef = useRef(false);
-  const transitionIdRef = useRef(0);
-  // The anchored scrollTop of the flip (see the anchor restore below): the
-  // restore stores it here and the flip commit's layout effect applies it —
-  // by then the count is already flipped, so no stale (frozen) scroll range
-  // can clamp the write mid-air when the new sequence is LONGER.
-  const pendingScrollRef = useRef<number | null>(null);
-  useLayoutEffect(() => {
-    // The incoming rowCount, not the (frozen) virtualizer range, decides the
-    // empty case: a zero count cannot be anchored at all.
-    const cannotAnchor = anchorRef.current === null || rowCount === 0;
-    if (cannotAnchor) {
-      // Unfreeze and let the streaming paint; the capture gate resets with
-      // it, so an emptied viewport reports a null live anchor (§4).
-      frozenRef.current = false;
-      setFrozenRows(null);
-      setFrozenSpans(null);
-      setFrozenSelection(null);
-      setDisplayCount(rowCount);
-    } else if (!frozenRef.current) {
-      frozenRef.current = true;
-      setFrozenRows(new Map(rowsRef.current));
-      setFrozenSpans(new Map(spans));
-      // The selection prop of THIS commit is still the pre-remap one: the
-      // console dispatches `visibility` (the bump) before `selection-remap`.
-      setFrozenSelection(selection);
-    }
-    transitionIdRef.current += 1;
-    pendingScrollRef.current = null;
-    // `spans` and `rowCount` are the current render's values; the rowsRef
-    // mirror is updated by the earlier [rows] layout effect of the commit.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [visibilityEpoch]);
-
-  /** Resolves a visible row's 1-based line_no by index: a current-truth
-   *  (epoch-gated) cache read first, else one get_rows(i, 1) probe; probes
-   *  land in the rows cache stamped with the epoch at call time (§4 qt7.3). */
-  const lineAt = useCallback(async (index: number): Promise<number | null> => {
-    // Gated read: a stale-epoch entry is not current truth; the row is
-    // probed again (the probe result re-stamps it).
-    const cached = ChunkPlanner.currentStamped(
-      rowsRef.current,
-      index,
-      epochsRef.current.visibility,
-    );
-    if (cached) {
-      return cached.row.line_no;
-    }
-    const epochAtCall = { ...epochsRef.current };
-    try {
-      const chunk = await ipc().getRows(index, 1);
-      const raw = chunk[0];
-      if (!raw) {
-        return null;
-      }
-      const dto = ChunkPlanner.toRow(raw);
-      // Cache only while the epoch still matches the call's: a probe raced
-      // across an epoch bump resolved against the old sequence. The probe's
-      // stamp is the epoch AT CALL TIME.
-      if (
-        epochAtCall.file === epochsRef.current.file &&
-        epochAtCall.visibility === epochsRef.current.visibility
-      ) {
-        // Stamp-aware overwrite (task-3 review finding): the fresh probe
-        // result ALWAYS installs, restamped with the call's epoch — a
-        // prev.has guard would leave a stale old-epoch entry in place
-        // forever (fresh result discarded, repeated re-fetch).
-        setRows((prev) =>
-          new Map(prev).set(index, {
-            row: dto,
-            epoch: epochAtCall.visibility,
-          }),
-        );
-        // The probe's spans travel with it (exx.2; already JS indexes from
-        // the ipc adapter's normalization).
-        setSpans((prev) => new Map(prev).set(index, raw.spans ?? []));
-      }
-      return dto.line_no;
-    } catch {
-      return null;
-    }
-  }, []);
-
-  // §4 qt7.3 anchor restore: on a visibility change, keep the anchor row at
-  // its captured viewport offset. Runs before the fetch effect in the same
-  // commit. Fallbacks: without a captured anchor (first row not in the rows
-  // cache at capture time) nothing happens - scrollTop stays as-is; when the
-  // anchor line plus everything after it is hidden, index resolves to null
-  // and anchorScrollTop sends the viewport to the bottom.
-  // Painted-freeze flip: a transition unfreezes exactly in the continuation
-  // that decided the new scrollTop (skip-gate hit, resolution, or the
-  // no-anchor fallback). The continuation does NOT write scrollTop itself:
-  // with the geometry frozen the scroll range is still the OLD one, and a
-  // webview clamps a target past it mid-air (owner repro 2026-12-01 round 3:
-  // growing sequences lost the anchored offset). Instead the continuation
-  // parks the value in pendingScrollRef and unfreezes; the flip commit's
-  // layout effect below applies it pre-paint once the new geometry is live —
-  // content and position still swap in one paint. The transition id guards
-  // the async end against superseding bumps and file loads.
-  useLayoutEffect(() => {
-    const captured = anchorRef.current;
+    setRows(stamped);
+    setSpans(nextSpans);
     const viewport = scrollRef.current;
-    if (!viewport) {
-      return;
-    }
-    const transitionId = transitionIdRef.current;
-    const unfreeze = (anchoredAt: number | null) => {
-      if (transitionId !== transitionIdRef.current) {
-        return;
-      }
-      pendingScrollRef.current = anchoredAt;
-      frozenRef.current = false;
-      setFrozenRows(null);
-      setFrozenSpans(null);
-      setFrozenSelection(null);
-      setDisplayCount(rowCount);
-    };
-    if (!captured) {
-      unfreeze(null);
-      return;
-    }
-    let cancelled = false;
-    void (async () => {
-      // Skip-gate (design 2026-11-25-flicker): when the row at the captured
-      // anchor index still carries the anchor line, keeping the anchored
-      // scrollTop keeps the anchor row at its captured offset — no search,
-      // no probes beyond the one gate probe. An index past the new rowCount
-      // probes and gets null: the gate falls through to the full search
-      // below. The re-assert also absorbs a clamp the count flip could
-      // cause: rows below the anchor may have vanished even when its line
-      // survived.
-      if (
-        anchorUnchanged(await lineAt(captured.index), captured.anchor.line)
-      ) {
-        if (cancelled) {
-          return;
-        }
-        unfreeze(
-          anchorScrollTop(
-            captured.index,
-            captured.anchor,
-            rowCount,
-            viewport.clientHeight,
-          ),
-        );
-        return;
-      }
-      const index = await resolveLineIndex(
-        captured.anchor.line,
-        rowCount,
-        lineAt,
-      );
-      if (cancelled || transitionId !== transitionIdRef.current) {
-        return;
-      }
-      unfreeze(
-        anchorScrollTop(
-          index,
-          captured.anchor,
-          rowCount,
-          viewport.clientHeight,
-        ),
-      );
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [visibilityEpoch, rowCount, lineAt]);
-
-  // The flip's anchored scrollTop: applied on the unfreeze commit, after
-  // React updated the virtualizer count/DOM height and before the paint.
-  useLayoutEffect(() => {
-    if (frozenRows !== null) {
-      return;
-    }
-    const pending = pendingScrollRef.current;
-    if (pending === null) {
-      return;
-    }
-    pendingScrollRef.current = null;
-    const viewport = scrollRef.current;
-    // scrollTop only - horizontal position is never programmatic (§4).
-    if (viewport) {
-      viewport.scrollTop = pending;
-    }
-  }, [frozenRows]);
-
-  // Visual items of the current layout pass (also the fetch effect's input).
-  const virtualItems = virtualizer.getVirtualItems();
-  // Painted maps (painted-freeze): during a visibility transition the frozen
-  // snapshot serves the cells; every other reader keeps the live maps.
-  // Selected-ness comes from the same snapshot (see frozenSelection): the
-  // live selection can already be the remapped one while the content is
-  // still pre-change — the band would detach from the selected row.
-  const paintedRows = frozenRows ?? rows;
-  const paintedSpans = frozenSpans ?? spans;
-  const paintedSelection = frozenSelection ?? selection;
-
-  // §4/§7: the live anchor ref updates on every layout pass, after the
-  // restore step above ran (so a same-commit visibility bump first sees the
-  // pre-refilter anchor). With a selection pivot on screen the anchor row is
-  // the pivot (2026-11-25 revision); the cache-consistency check
-  // (cached line at the pivot index must equal the pivot line captured at
-  // selection time) makes a stale mid-refetch pivot index fall back to the
-  // top row rather than anchor a different row by accident.
-  useLayoutEffect(() => {
-    const viewport = scrollRef.current;
-    // The freeze holds the captured anchor: mid-transition recaptures read
-    // the live maps' re-keyed indexes and would replace a valid pivot anchor
-    // with a stale top-row one (the next toggle would then restore to the
-    // wrong line).
-    if (frozenRef.current) {
-      return;
-    }
-    const first = virtualItems[0];
-    if (!viewport || !first) {
-      anchorRef.current = null;
-      return;
-    }
-    const pivot =
-      pivotLineRef.current !== null &&
-      selection.anchor !== null &&
-      (ChunkPlanner.currentStamped(
-        rowsRef.current,
-        selection.anchor,
-        epochsRef.current.visibility,
-      )?.row.line_no ?? null) === pivotLineRef.current
-        ? { index: selection.anchor, line: pivotLineRef.current }
+    // The install scrollTop derives from the capture's exact px (pivot won
+    // when captured, else the first row; past-end anchors go to the max).
+    const capturePx =
+      win.anchorIndex === null
+        ? null
+        : capturePxRef.current.pivot ?? capturePxRef.current.first ?? 0;
+    const anchorLine =
+      win.anchorIndex !== null
+        ? (win.rows[win.anchorIndex - win.windowStart]?.line_no ?? null)
         : null;
-    anchorRef.current = anchorForChange(
-      {
-        index: first.index,
-        line:
-          ChunkPlanner.currentStamped(
-            rowsRef.current,
-            first.index,
-            epochsRef.current.visibility,
-          )?.row.line_no ?? null,
-      },
-      pivot,
-      viewport.scrollTop,
-      viewport.clientHeight,
-    );
-  }, [virtualItems, rows, selection]);
+    appliedAnchorRef.current =
+      win.anchorIndex !== null && anchorLine !== null
+        ? { index: win.anchorIndex, line: anchorLine }
+        : null;
+    if (viewport) {
+      viewport.scrollTop = anchorScrollTop(
+        win.anchorIndex,
+        { line: anchorLine ?? 0, offsetPx: capturePx ?? 0 },
+        rowCount,
+        viewport.clientHeight,
+      );
+    }
+    // The slice is paired with the epoch by the reducer (one commit);
+    // rowCount rides as a dep so a same-commit count change cannot race the
+    // clamp math. transition is per-epoch and cannot regress.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [transition, visibilityEpoch, rowCount]);
 
   /** §4 copy: raw lines (Ctrl+C / Copy) or the Message column. Rows missing
    * from the visible cache are fetched first. Resolves to the copy text. */
@@ -587,6 +311,15 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
     }
     return text;
   };
+
+  // Visual items of the current layout pass (also the fetch effect's input).
+  const virtualItems = virtualizer.getVirtualItems();
+  // Painted maps are the LIVE maps now: the install effect replaces them
+  // wholesale on the transition commit (spec 2026-12-01-transition-frame),
+  // so no entry of a past epoch can paint at an in-window index.
+  const paintedRows = rows;
+  const paintedSpans = spans;
+  const paintedSelection = selection;
 
   /** Visible rows by index for a set of indexes (copy, §4 menu pin
    *  evaluation): the cache's CURRENT-TRUTH entries (epoch-gated — a stale
@@ -611,6 +344,46 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
     },
     [rows, rowCount],
   );
+
+  /** Resolves a visible row's 1-based line_no by index: a current-truth
+   *  (epoch-gated) cache read first, else one get_rows(i, 1) probe; probes
+   *  land in the rows cache stamped with the epoch at call time (§4 qt7.3).
+   *  Still the §8 scroll-to-row and the transition-capture probe helper;
+   *  the transition itself no longer probes (backend frame protocol). */
+  const lineAt = useCallback(async (index: number): Promise<number | null> => {
+    const cached = ChunkPlanner.currentStamped(
+      rowsRef.current,
+      index,
+      epochsRef.current.visibility,
+    );
+    if (cached) {
+      return cached.row.line_no;
+    }
+    const epochAtCall = { ...epochsRef.current };
+    try {
+      const chunk = await ipc().getRows(index, 1);
+      const raw = chunk[0];
+      if (!raw) {
+        return null;
+      }
+      const dto = ChunkPlanner.toRow(raw);
+      if (
+        epochAtCall.file === epochsRef.current.file &&
+        epochAtCall.visibility === epochsRef.current.visibility
+      ) {
+        setRows((prev) =>
+          new Map(prev).set(index, {
+            row: dto,
+            epoch: epochAtCall.visibility,
+          }),
+        );
+        setSpans((prev) => new Map(prev).set(index, raw.spans ?? []));
+      }
+      return dto.line_no;
+    } catch {
+      return null;
+    }
+  }, []);
 
   // §4 §8 scroll-to-row: center the given 1-based line in the viewport. The
   // line resolves through the VISIBLE sequence (it shifts under filters),
@@ -643,12 +416,13 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
     if (!viewport) {
       return null;
     }
-    const live = anchorRef.current;
+    // The installed frame's anchor: the backend resolved it (§4 text RPC).
+    const live = appliedAnchorRef.current;
     return {
       scrollTop: viewport.scrollTop,
       scrollLeft: viewport.scrollLeft,
-      anchor: live ? { index: live.index, line: live.anchor.line } : null,
-      anchorOffsetPx: live ? live.anchor.offsetPx : 0,
+      anchor: live ? { ...live } : null,
+      anchorOffsetPx: live ? live.index * ROW_HEIGHT_PX - viewport.scrollTop : 0,
     };
   }, []);
 
@@ -656,10 +430,6 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
    *  viewport facts, read from the current-epoch cache with 1-row probes for
    *  the misses. The exact px offsets ride capturePxRef — the install's
    *  scrollTop derives from them, not from the wire's rounded rows. */
-  const capturePxRef = useRef<{ first: number | null; pivot: number | null }>({
-    first: null,
-    pivot: null,
-  });
   const transitionCapture = useCallback(async (): Promise<
     TransitionCapture | null
   > => {
@@ -1044,11 +814,12 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
           // every re-keying: match it wherever the row is painted. Index
           // membership stays the primary and the multi-row path; the pivot
           // line only WIDENS the band's presence.
+          // The band = index membership (spec 2026-12-01-transition-frame):
+          // rows, selection and scrollTop swap in ONE commit from the frame,
+          // so the band cannot detach from the selected row — the 2026-12-01
+          // race windows existed only in the probe-driven transition.
           const selected =
-            paintedSelection.selected.includes(vi.index) ||
-            (paintedSelection.selected.length > 0 &&
-              pivotLineRef.current !== null &&
-              row?.line_no === pivotLineRef.current);
+            paintedSelection.selected.includes(vi.index);
           return (
             <div
               key={vi.key}
