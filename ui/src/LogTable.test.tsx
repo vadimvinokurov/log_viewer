@@ -736,4 +736,92 @@ describe("visibility transition: the pivot never leaves its offset", () => {
     });
     expect(ref.current?.viewport()?.anchor?.line).toBe(PIVOT_LINE2);
   });
+
+  it("growing change: the anchored scrollTop write lands on the NEW geometry", async () => {
+    // The flip side of the geometry freeze: with the sequence GROWING the
+    // frozen height is SMALLER than the anchored target, so a scrollTop
+    // write that happens before the count flip is clamped by the webview's
+    // old scroll range — the selected row never reaches its captured offset.
+    // jsdom does not clamp, so the observable is the geometry AT the write:
+    // inner height must already be the post-change size.
+    const START = SEQ_B; // 225 rows (the %4-filtered view)
+    const GROWN = SEQ_A; // 300 rows
+    const GROW_LINE = 293; // 293 % 4 !== 0 — survives both ways
+    const GROW_B_INDEX = 219; // 292 - 73 multiples of 4 below line 292
+    const GROW_A_INDEX = 292;
+    const SC3 = GROW_B_INDEX * 18 - OFF_PX; // 3906 < max_B = 3978
+    const TARGET = GROW_A_INDEX * 18 - OFF_PX; // 5220
+    const HEIGHT_B2 = `${START.length * 18 + 18}px`; // 4068px
+    const HEIGHT_A2 = `${GROWN.length * 18 + 18}px`; // 5418px
+    const writes: { v: number; h: string }[] = [];
+
+    const { container, ref, rerender } = mountTable({
+      rowCount: START.length,
+      selection: { selected: [GROW_B_INDEX], anchor: GROW_B_INDEX },
+    });
+    await act(async () => {
+      resolveRequest(firstRequest(), START.map(aRawRow));
+    });
+    const scroll = container.querySelector(".table-scroll");
+    const inner = container.querySelector(".table-inner");
+    if (!(scroll instanceof HTMLElement) || !(inner instanceof HTMLElement)) {
+      throw new Error("harness: .table-scroll/.table-inner not found");
+    }
+    let real = SC3;
+    Object.defineProperty(scroll, "scrollTop", {
+      configurable: true,
+      get: () => real,
+      set(v: number) {
+        if (v === real) return;
+        real = v;
+        writes.push({ v, h: inner.style.height });
+      },
+    });
+    await act(async () => {
+      scroll.scrollTop = SC3;
+      scroll.dispatchEvent(new Event("scroll"));
+      ResizeObserverStub.notifyAll();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(lineAtOffset(container, SC3, OFF_PX)).toBe(String(GROW_LINE));
+    rerender({ selection: { selected: [GROW_B_INDEX], anchor: GROW_B_INDEX } });
+
+    // ---- toggle the replication category ON (epoch 2): 225 -> 300 rows ----
+    rerender({ rowCount: GROWN.length, visibilityEpoch: 2 });
+    await act(async () => {
+      for (const r of h.requests.filter((x) => !x.resolved && x.limit > 1)) {
+        resolveFrom(GROWN, r);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await act(async () => {
+      for (const r of h.requests.filter((x) => !x.resolved && x.limit === 1)) {
+        resolveFrom(GROWN, r);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    // The anchored write: its value is the captured offset's target and the
+    // geometry AT the write is already the grown one (in a real webview the
+    // old smaller range would clamp an earlier write).
+    const write = writes.find((w) => w.v === TARGET);
+    expect(write).toBeDefined();
+    expect(write?.h).toBe(HEIGHT_A2);
+    expect(
+      writes.find((w) => w.v === TARGET && w.h === HEIGHT_B2),
+    ).toBeUndefined();
+    // Settled: the selected row is exactly on its captured offset.
+    await act(async () => {
+      scroll.dispatchEvent(new Event("scroll"));
+      ResizeObserverStub.notifyAll();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(inner.style.height).toBe(HEIGHT_A2);
+    expect(scroll.scrollTop).toBe(TARGET);
+    expect(lineAtOffset(container, TARGET, OFF_PX)).toBe(String(GROW_LINE));
+    rerender({ selection: { selected: [GROW_A_INDEX], anchor: GROW_A_INDEX } });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(ref.current?.viewport()?.anchor?.line).toBe(GROW_LINE);
+  });
 });

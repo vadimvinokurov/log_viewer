@@ -270,6 +270,11 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
   >(null);
   const frozenRef = useRef(false);
   const transitionIdRef = useRef(0);
+  // The anchored scrollTop of the flip (see the anchor restore below): the
+  // restore stores it here and the flip commit's layout effect applies it —
+  // by then the count is already flipped, so no stale (frozen) scroll range
+  // can clamp the write mid-air when the new sequence is LONGER.
+  const pendingScrollRef = useRef<number | null>(null);
   useLayoutEffect(() => {
     // The incoming rowCount, not the (frozen) virtualizer range, decides the
     // empty case: a zero count cannot be anchored at all.
@@ -287,6 +292,7 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
       setFrozenSpans(new Map(spans));
     }
     transitionIdRef.current += 1;
+    pendingScrollRef.current = null;
     // `spans` and `rowCount` are the current render's values; the rowsRef
     // mirror is updated by the earlier [rows] layout effect of the commit.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -349,9 +355,14 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
   // and anchorScrollTop sends the viewport to the bottom.
   // Painted-freeze flip: a transition unfreezes exactly in the continuation
   // that decided the new scrollTop (skip-gate hit, resolution, or the
-  // no-anchor fallback) — content and position swap in one paint. The
-  // transition id guards the async end against superseding bumps and file
-  // loads (only the latest transition's continuation may flip).
+  // no-anchor fallback). The continuation does NOT write scrollTop itself:
+  // with the geometry frozen the scroll range is still the OLD one, and a
+  // webview clamps a target past it mid-air (owner repro 2026-12-01 round 3:
+  // growing sequences lost the anchored offset). Instead the continuation
+  // parks the value in pendingScrollRef and unfreezes; the flip commit's
+  // layout effect below applies it pre-paint once the new geometry is live —
+  // content and position still swap in one paint. The transition id guards
+  // the async end against superseding bumps and file loads.
   useLayoutEffect(() => {
     const captured = anchorRef.current;
     const viewport = scrollRef.current;
@@ -359,40 +370,43 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
       return;
     }
     const transitionId = transitionIdRef.current;
-    const unfreeze = () => {
+    const unfreeze = (anchoredAt: number | null) => {
       if (transitionId !== transitionIdRef.current) {
         return;
       }
+      pendingScrollRef.current = anchoredAt;
       frozenRef.current = false;
       setFrozenRows(null);
       setFrozenSpans(null);
       setDisplayCount(rowCount);
     };
     if (!captured) {
-      unfreeze();
+      unfreeze(null);
       return;
     }
     let cancelled = false;
     void (async () => {
       // Skip-gate (design 2026-11-25-flicker): when the row at the captured
-      // anchor index still carries the anchor line, keeping scrollTop keeps
-      // the anchor row at its captured offset — no search, no probes beyond
-      // the one gate probe. An index past the new rowCount probes and gets
-      // null: the gate falls through to the full search below. The re-assert
-      // write also absorbs any clamp the count flip could cause: rows below
-      // the anchor may have vanished even when the anchor line survived.
+      // anchor index still carries the anchor line, keeping the anchored
+      // scrollTop keeps the anchor row at its captured offset — no search,
+      // no probes beyond the one gate probe. An index past the new rowCount
+      // probes and gets null: the gate falls through to the full search
+      // below. The re-assert also absorbs a clamp the count flip could
+      // cause: rows below the anchor may have vanished even when its line
+      // survived.
       if (
         anchorUnchanged(await lineAt(captured.index), captured.anchor.line)
       ) {
         if (cancelled) {
           return;
         }
-        unfreeze();
-        viewport.scrollTop = anchorScrollTop(
-          captured.index,
-          captured.anchor,
-          rowCount,
-          viewport.clientHeight,
+        unfreeze(
+          anchorScrollTop(
+            captured.index,
+            captured.anchor,
+            rowCount,
+            viewport.clientHeight,
+          ),
         );
         return;
       }
@@ -404,21 +418,37 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
       if (cancelled || transitionId !== transitionIdRef.current) {
         return;
       }
-      if (frozenRef.current) {
-        unfreeze();
-      }
-      // scrollTop only - horizontal position is never programmatic (§4).
-      viewport.scrollTop = anchorScrollTop(
-        index,
-        captured.anchor,
-        rowCount,
-        viewport.clientHeight,
+      unfreeze(
+        anchorScrollTop(
+          index,
+          captured.anchor,
+          rowCount,
+          viewport.clientHeight,
+        ),
       );
     })();
     return () => {
       cancelled = true;
     };
   }, [visibilityEpoch, rowCount, lineAt]);
+
+  // The flip's anchored scrollTop: applied on the unfreeze commit, after
+  // React updated the virtualizer count/DOM height and before the paint.
+  useLayoutEffect(() => {
+    if (frozenRows !== null) {
+      return;
+    }
+    const pending = pendingScrollRef.current;
+    if (pending === null) {
+      return;
+    }
+    pendingScrollRef.current = null;
+    const viewport = scrollRef.current;
+    // scrollTop only - horizontal position is never programmatic (§4).
+    if (viewport) {
+      viewport.scrollTop = pending;
+    }
+  }, [frozenRows]);
 
   // Visual items of the current layout pass (also the fetch effect's input).
   const virtualItems = virtualizer.getVirtualItems();
