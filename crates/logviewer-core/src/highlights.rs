@@ -126,17 +126,16 @@ mod tests {
   use super::*;
   use crate::matching::Matcher;
   use crate::parser::Row;
-  use crate::parser::UNCATEGORIZED;
 
   /// A row with just what the highlight engine looks at (line_no, message).
+  /// Intern ids are opaque to the engine (stage 1, log_viewer2-cx4.1).
   fn row(line_no: u32, message: &str) -> Row {
     Row {
       line_no,
-      time_display: String::new(),
-      category: UNCATEGORIZED.to_string(),
+      time_id: 0,
+      category_id: 0,
       level: crate::parser::Level::Msg,
       message: message.to_string(),
-      raw: Vec::new(),
     }
   }
 

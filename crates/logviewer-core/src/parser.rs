@@ -1,4 +1,16 @@
 //! Row parsing for formats A ("KSIVA") and B ("PLAIN") (FUNCTIONAL_SPEC §3).
+//!
+//! Stage-1 perf layout (log_viewer2-cx4.1): a row stores only ids into the
+//! per-field intern tables (`InternPool`). The table lives in the loaded
+//! `FileModel`; display text is looked up by id. `Row.raw` is gone — the full
+//! line text is served from the retained mmap by `FileModel::line_text`.
+//!
+//! Dual-path oracle: the old eager parser (pre-cx4.1) is preserved verbatim
+//! as a test-only reference (`tests::reference`), and
+//! `tests::dual_path_row_equality` byte-compares both paths on the fixture
+//! corpus plus the 1..5-token UNCATEGORIZED edge shapes of §3.
+
+use std::collections::HashMap;
 
 use crate::format::Format;
 
@@ -16,35 +28,97 @@ pub enum Level {
   Trace,
 }
 
-/// One parsed source line (§3).
+/// One parsed source line (§3, interned). `time_id`/`category_id` index the
+/// intern tables held by the loaded model; display text comes from
+/// `FileModel::time_text` / `FileModel::category_text`. The message stays an
+/// owned `String` in stage 1 (lazy windows are the stage-2 scope).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Row {
   /// 1-based line number in the source file, stable across filtering (§4).
   pub line_no: u32,
-  /// Time of day `HH:MM:SS.mmm`; for format A the date part before `T` is stripped.
-  pub time_display: String,
-  /// Full category string, hierarchical by `/`; `uncategorized` when missing (§3).
-  pub category: String,
+  /// Id of the time-of-day text `HH:MM:SS.mmm` (`HH:MM:SS.mmm` repeats
+  /// densely); for format A the date part before `T` is stripped at parse.
+  pub time_id: u32,
+  /// Id of the full category string (hierarchical by `/`; the id of the
+  /// `uncategorized` constant when missing, §3).
+  pub category_id: u32,
   pub level: Level,
   /// Message text: the rest of the line after the recognized fields.
   pub message: String,
-  /// Original bytes exactly as they were passed in (line without its terminator).
-  pub raw: Vec<u8>,
 }
 
-/// Parse one raw line (without its line terminator) into a row (FUNCTIONAL_SPEC §3).
-pub fn parse(format: Format, line_no: u32, raw: &[u8]) -> Row {
-  let (time_display, category, level, message) = match format {
+/// Per-field intern table (§16 stage 1): the distinct display strings of one
+/// field plus their ids. Distinct texts repeat densely, so the table keeps
+/// memory flat while rows shrink to ids.
+pub struct InternPool {
+  items: Vec<String>,
+  ids: HashMap<String, u32>,
+}
+
+impl Default for InternPool {
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
+impl InternPool {
+  pub fn new() -> InternPool {
+    InternPool {
+      items: Vec::new(),
+      ids: HashMap::new(),
+    }
+  }
+
+  /// Id of the lossy-UTF-8 text of `bytes`, interning it on first sight.
+  pub fn intern(&mut self, bytes: &[u8]) -> u32 {
+    let key = String::from_utf8_lossy(bytes);
+    if let Some(&id) = self.ids.get(key.as_ref()) {
+      return id;
+    }
+    let id = u32::try_from(self.items.len())
+      .expect("intern tables over u32::MAX distinct texts are out of scope");
+    self.items.push(key.into_owned());
+    self.ids.insert(self.items.last().expect("just pushed").clone(), id);
+    id
+  }
+
+  /// Text of intern id `id` (the id space is the table's, §16 stage 1).
+  pub fn text(&self, id: u32) -> &str {
+    self
+      .items
+      .get(usize::try_from(id).unwrap_or(usize::MAX))
+      .map_or("", |s| s.as_str())
+  }
+
+  /// The interned texts in first-sighting order (the model's storage).
+  pub fn into_items(self) -> Vec<String> {
+    self.items
+  }
+}
+
+/// Parse one raw line (without its line terminator) into an interned row
+/// (FUNCTIONAL_SPEC §3). The interning pools are the load's tables; ids are
+/// stable within one loaded model.
+pub fn parse(
+  format: Format,
+  line_no: u32,
+  raw: &[u8],
+  times: &mut InternPool,
+  categories: &mut InternPool,
+) -> Row {
+  let (time_bytes, category_bytes, level, message) = match format {
     Format::Ksiva => parse_ksiva(raw),
     Format::Plain => parse_plain(raw),
   };
   Row {
     line_no,
-    time_display,
-    category,
+    time_id: times.intern(time_bytes),
+    category_id: match category_bytes {
+      Some(bytes) => categories.intern(bytes),
+      None => categories.intern(UNCATEGORIZED.as_bytes()),
+    },
     level,
     message,
-    raw: raw.to_vec(),
   }
 }
 
@@ -126,32 +200,31 @@ fn message_start(tokens: &Tokens<'_>, line_len: usize, k: usize) -> usize {
     .map_or(line_len, |&(start, _)| start)
 }
 
+/// The `(time, category, level, message)` of one format A line, before
+/// interning: `category` is `None` for the uncategorized edge shapes (§3).
+/// (time, category) = "ksiva", (u8) = "k"...
+type ParsedParts<'a> = (&'a [u8], Option<&'a [u8]>, Level, String);
+
 /// Format A "ksiva" (§3): `timestamp category [LOG_LEVEL] message`.
 /// 1 field = uncategorized, empty message; 2 fields = uncategorized, the
 /// second field is the message; 3+ fields: field 2 = category, field 3 = level
 /// candidate (unrecognized → MSG, candidate and rest = message).
-fn parse_ksiva(line: &[u8]) -> (String, String, Level, String) {
+fn parse_ksiva(line: &[u8]) -> ParsedParts<'_> {
   let tokens = tokenize(line);
-  let ts = tokens.first().map_or(&[][..], |&(_, t)| t);
-  let time_display = ksiva_time_display(ts);
+  let time = tokens.first().map_or(&[][..], |&(_, t)| ksiva_time_bytes(t));
   match tokens.len() {
-    0 | 1 => (time_display, UNCATEGORIZED.to_string(), Level::Msg, String::new()),
-    2 => {
-      let category = UNCATEGORIZED.to_string();
-      let message = message_at_start(line, tokens[1].0);
-      (time_display, category, Level::Msg, message)
-    }
+    0 | 1 => (time, None, Level::Msg, String::new()),
+    2 => (time, None, Level::Msg, message_at_start(line, tokens[1].0)),
     _ => {
-      let category = lossy(tokens[1].1);
+      let category = tokens[1].1;
       match recognize_level(tokens[2].1) {
-        Some(level) => {
-          let message = message_at_start(line, message_start(&tokens, line.len(), 2));
-          (time_display, category, level, message)
-        }
-        None => {
-          let message = message_at_start(line, tokens[2].0);
-          (time_display, category, Level::Msg, message)
-        }
+        Some(level) => (
+          time,
+          Some(category),
+          level,
+          message_at_start(line, message_start(&tokens, line.len(), 2)),
+        ),
+        None => (time, Some(category), Level::Msg, message_at_start(line, tokens[2].0)),
       }
     }
   }
@@ -162,45 +235,35 @@ fn parse_ksiva(line: &[u8]) -> (String, String, Level, String) {
 /// uncategorized, empty message; 2 fields = uncategorized, field 2 is the
 /// message (the elapsed slot stays absent); 3 fields = field 3 is the level
 /// candidate, category uncategorized; 4+ fields: field 4 = category.
-fn parse_plain(line: &[u8]) -> (String, String, Level, String) {
+fn parse_plain(line: &[u8]) -> ParsedParts<'_> {
   let tokens = tokenize(line);
-  let time_display = tokens.first().map_or(String::new(), |&(_, t)| lossy(t));
+  let time = tokens.first().map_or(&[][..], |&(_, t)| t);
   match tokens.len() {
-    0 | 1 => (time_display, UNCATEGORIZED.to_string(), Level::Msg, String::new()),
-    2 => {
-      let category = UNCATEGORIZED.to_string();
-      let message = message_at_start(line, tokens[1].0);
-      (time_display, category, Level::Msg, message)
-    }
+    0 | 1 => (time, None, Level::Msg, String::new()),
+    2 => (time, None, Level::Msg, message_at_start(line, tokens[1].0)),
     3 => match recognize_level(tokens[2].1) {
-      Some(level) => (time_display, UNCATEGORIZED.to_string(), level, String::new()),
-      None => {
-        let message = message_at_start(line, tokens[2].0);
-        (time_display, UNCATEGORIZED.to_string(), Level::Msg, message)
-      }
+      Some(level) => (time, None, level, String::new()),
+      None => (time, None, Level::Msg, message_at_start(line, tokens[2].0)),
     },
     _ => match recognize_level(tokens[2].1) {
-      Some(level) => {
-        let category = lossy(tokens[3].1);
-        let message = message_at_start(line, message_start(&tokens, line.len(), 3));
-        (time_display, category, level, message)
-      }
-      None => {
-        let message = message_at_start(line, tokens[2].0);
-        (time_display, UNCATEGORIZED.to_string(), Level::Msg, message)
-      }
+      Some(level) => (
+        time,
+        Some(tokens[3].1),
+        level,
+        message_at_start(line, message_start(&tokens, line.len(), 3)),
+      ),
+      None => (time, None, Level::Msg, message_at_start(line, tokens[2].0)),
     },
   }
 }
 
-/// Time-of-day display for a format A timestamp (§3): if the timestamp carries
+/// Time-of-day bytes for a format A timestamp (§3): if the timestamp carries
 /// a date, it is separated by a `T` and only the part after it is shown.
-fn ksiva_time_display(ts: &[u8]) -> String {
-  let part = match ts.iter().position(|&b| b == b'T') {
+fn ksiva_time_bytes(ts: &[u8]) -> &[u8] {
+  match ts.iter().position(|&b| b == b'T') {
     Some(i) => &ts[i + 1..],
     None => ts,
-  };
-  lossy(part)
+  }
 }
 
 /// Text of `line` from byte offset `start` to the end of the line.
@@ -216,22 +279,127 @@ fn lossy(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::workspace::FileModel;
 
   // ---------------------------------------------------------------- helpers
 
-  fn ksiva(raw: &[u8]) -> Row {
-    parse(Format::Ksiva, 1, raw)
+  /// The rendered row shape the reference parser and the interning path both
+  /// produce, so the dual-path oracle can compare them byte for byte.
+  #[derive(Debug, Clone, PartialEq)]
+  struct RenderedRow {
+    line_no: u32,
+    time_display: String,
+    category: String,
+    level: Level,
+    message: String,
   }
 
-  fn plain(raw: &[u8]) -> Row {
-    parse(Format::Plain, 1, raw)
+  /// The new (interning) path, rendered from fresh tables.
+  fn rendered(format: Format, line_no: u32, raw: &[u8]) -> RenderedRow {
+    let mut times = InternPool::new();
+    let mut cats = InternPool::new();
+    let row = parse(format, line_no, raw, &mut times, &mut cats);
+    RenderedRow {
+      line_no: row.line_no,
+      time_display: times.text(row.time_id).to_owned(),
+      category: cats.text(row.category_id).to_owned(),
+      level: row.level,
+      message: row.message,
+    }
   }
 
-  fn assert_row(row: &Row, time: &str, category: &str, level: Level, message: &str) {
+  fn ksiva(raw: &[u8]) -> RenderedRow {
+    rendered(Format::Ksiva, 1, raw)
+  }
+
+  fn plain(raw: &[u8]) -> RenderedRow {
+    rendered(Format::Plain, 1, raw)
+  }
+
+  fn assert_row(row: &RenderedRow, time: &str, category: &str, level: Level, message: &str) {
     assert_eq!(row.time_display, time);
     assert_eq!(row.category, category);
     assert_eq!(row.level, level);
     assert_eq!(row.message, message);
+  }
+
+  /// The old eager parser (pre-cx4.1), preserved verbatim as the dual-path
+  /// reference oracle. Produces the same rendered shape from owned strings.
+  mod reference {
+    use super::*;
+
+    pub(super) struct RefRow {
+      pub(super) time_display: String,
+      pub(super) category: String,
+      pub(super) level: Level,
+      pub(super) message: String,
+    }
+
+    pub(super) fn parse(format: Format, raw: &[u8]) -> RefRow {
+      let (time_display, category, level, message) = match format {
+        Format::Ksiva => parse_ksiva(raw),
+        Format::Plain => parse_plain(raw),
+      };
+      RefRow { time_display, category, level, message }
+    }
+
+    fn parse_ksiva(line: &[u8]) -> (String, String, Level, String) {
+      let tokens = tokenize(line);
+      let ts = tokens.first().map_or(&[][..], |&(_, t)| t);
+      let time_display = lossy(ksiva_time_bytes(ts));
+      match tokens.len() {
+        0 | 1 => (time_display, UNCATEGORIZED.to_owned(), Level::Msg, String::new()),
+        2 => {
+          let category = UNCATEGORIZED.to_owned();
+          let message = message_at_start(line, tokens[1].0);
+          (time_display, category, Level::Msg, message)
+        }
+        _ => {
+          let category = lossy(tokens[1].1);
+          match recognize_level(tokens[2].1) {
+            Some(level) => {
+              let message = message_at_start(line, message_start(&tokens, line.len(), 2));
+              (time_display, category, level, message)
+            }
+            None => {
+              let message = message_at_start(line, tokens[2].0);
+              (time_display, category, Level::Msg, message)
+            }
+          }
+        }
+      }
+    }
+
+    fn parse_plain(line: &[u8]) -> (String, String, Level, String) {
+      let tokens = tokenize(line);
+      let time_display = tokens.first().map_or(String::new(), |&(_, t)| lossy(t));
+      match tokens.len() {
+        0 | 1 => (time_display, UNCATEGORIZED.to_owned(), Level::Msg, String::new()),
+        2 => {
+          let category = UNCATEGORIZED.to_owned();
+          let message = message_at_start(line, tokens[1].0);
+          (time_display, category, Level::Msg, message)
+        }
+        3 => match recognize_level(tokens[2].1) {
+          Some(level) => (time_display, UNCATEGORIZED.to_owned(), level, String::new()),
+          None => {
+            let message = message_at_start(line, tokens[2].0);
+            (time_display, UNCATEGORIZED.to_owned(), Level::Msg, message)
+          }
+        },
+        _ => match recognize_level(tokens[2].1) {
+          Some(level) => {
+            let category = lossy(tokens[3].1);
+            let message = message_at_start(line, message_start(&tokens, line.len(), 3));
+            (time_display, category, level, message)
+          }
+          None => {
+            let message = message_at_start(line, tokens[2].0);
+            (time_display, UNCATEGORIZED.to_owned(), Level::Msg, message)
+          }
+        },
+      }
+    }
   }
 
   const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
@@ -241,6 +409,12 @@ mod tests {
   fn fixture_lines(name: &str) -> Vec<Vec<u8>> {
     let path = std::path::Path::new(FIXTURES).join(name);
     let data = std::fs::read(&path).unwrap_or_else(|e| panic!("read {path:?}: {e}"));
+    lines_of(&data)
+  }
+
+  /// Line split of file bytes: on `\n`, trailing `\r` removed, the final
+  /// segment after a trailing newline dropped.
+  fn lines_of(data: &[u8]) -> Vec<Vec<u8>> {
     let mut lines: Vec<Vec<u8>> = data
       .split(|&b| b == b'\n')
       .map(|l| {
@@ -255,6 +429,126 @@ mod tests {
       lines.pop(); // trailing newline: no phantom final line
     }
     lines
+  }
+
+  /// A temp file unique to this process + test (parallel cargo runs /
+  /// threads must never truncate a file another reader has mapped: SIGBUS).
+  fn temp_bytes(name: &str, data: &[u8]) -> std::path::PathBuf {
+    let path = std::env::temp_dir().join(format!("{name}-{}.log", std::process::id()));
+    std::fs::write(&path, data).unwrap_or_else(|e| panic!("write {path:?}: {e}"));
+    path
+  }
+
+  /// The loaded-model rows rendered through the intern tables (the read side
+  /// the UI sees) plus the mmap-served full line text.
+  fn model_rendered(model: &FileModel) -> (Vec<RenderedRow>, Vec<String>) {
+    let mut rows = Vec::new();
+    let mut texts = Vec::new();
+    for i in 0..model.line_count() as usize {
+      let row = model.row(i).expect("row in range");
+      rows.push(RenderedRow {
+        line_no: row.line_no,
+        time_display: model.time_text(row.time_id).to_owned(),
+        category: model.category_text(row.category_id).to_owned(),
+        level: row.level,
+        message: row.message.clone(),
+      });
+      texts.push(model.line_text(i).into_owned());
+    }
+    (rows, texts)
+  }
+
+  /// Dual-path oracle, one dataset: the load path (scanner → interning parse
+  /// → model) must produce rows byte-identical to the old eager reference,
+  /// and the mmap-served full-line text must equal the reference raw bytes.
+  /// The format is the scanner's auto-detection, exactly what the model used.
+  fn check_dual_path(name: &str, data: &[u8], format: Format) {
+    assert_eq!(
+      crate::scanner::format_from_reader(data),
+      format,
+      "{name}: dataset must auto-detect as the expected format"
+    );
+    let path = temp_bytes(name, data);    let (model, _) = FileModel::load_path(&path).unwrap();
+    let (rows, texts) = model_rendered(&model);
+    let lines = lines_of(data);
+    assert_eq!(rows.len(), lines.len(), "{name}: line count");
+    for (i, line) in lines.iter().enumerate() {
+      let raw = reference::parse(format, line);
+      let rendered = RenderedRow {
+        line_no: u32::try_from(i + 1).expect("line numbers under u32::MAX in tests"),
+        time_display: raw.time_display,
+        category: raw.category,
+        level: raw.level,
+        message: raw.message,
+      };
+      assert_eq!(rows[i], rendered, "{name} line {}: dual-path mismatch", i + 1);
+      assert_eq!(
+        texts[i],
+        String::from_utf8_lossy(line),
+        "{name} line {}: mmap line text mismatch",
+        i + 1
+      );
+    }
+  }
+
+  #[test]
+  fn dual_path_row_equality_ksiva_fixture() {
+    let data = fixture_bytes("parsing_ksiva.log");
+    check_dual_path("lv_dp_ksiva", &data, Format::Ksiva);
+  }
+
+  #[test]
+  fn dual_path_row_equality_plain_fixture() {
+    let data = fixture_bytes("parsing_plain.log");
+    check_dual_path("lv_dp_plain", &data, Format::Plain);
+  }
+
+  #[test]
+  fn dual_path_row_equality_edge_fixture() {
+    let data = fixture_bytes("parsing_edge.log");
+    check_dual_path("lv_dp_edge", &data, Format::Ksiva);
+  }
+
+  fn fixture_bytes(name: &str) -> Vec<u8> {
+    // Exact file bytes: the lines must keep their original separators.
+    let path = std::path::Path::new(FIXTURES).join(name);
+    std::fs::read(&path).unwrap_or_else(|e| panic!("read {path:?}: {e}"))
+  }
+
+  /// The §3 edge shapes, 0..=4 structural tokens per format, including
+  /// bracketed tags, multi-space separators and non-UTF-8 bytes (lossy).
+  #[test]
+  fn dual_path_row_equality_uncategorized_edge_shapes() {
+    let edge_ksiva: &[&[u8]] = &[
+      b"",
+      b"2024-01-01T10:00:01.000",
+      b"2024-01-01T10:00:02.000 standalone",
+      b"2024-01-01T10:00:03.000 app LOG_ERR",
+      b"2024-01-01T10:00:04.000 app LOG_MSG message here",
+      b"2024-01-01T10:00:05.000 app candidate words",
+      b"2024-01-01T10:00:06.000 app [LOG_ERR] bracketed tag",
+      b"2024-01-01T10:00:07.000   app   LOG_MSG   spaced   message",
+      b"2024-01-01T10:00:08.000 app LOG_MSG \xff\xfe lossy tail",
+      b"2024-01-01T10:00:09.000 c\xffat LOG_MSG lossy category",
+    ];
+    let edge_plain: &[&[u8]] = &[
+      // The first line is a full 5-field PLAIN line: format detection (§3)
+      // needs it; the edge shapes below follow.
+      b"10:00:00.000 0.000 msg cfg full first line",
+      b"",  // empty line: 0 tokens (§3 edge)
+      b"10:00:01.000",
+      b"10:00:02.000 leftover",
+      b"10:00:03.000 0.500 crt",
+      b"10:00:04.000 0.500 oops",
+      b"10:00:05.000 0.500 err cfg message here",
+      b"10:00:06.000 0.500 unknown unknown cfg words",
+      b"10:00:07.000 0.500 err cfg multi   space",
+      b"10:00:08.000 0.500 msg c\xffat lossy category",
+    ];
+    let ksiva_data: Vec<u8> = edge_ksiva.join(&b'\n').into_iter().collect();
+    check_dual_path("lv_dp_edge_ksiva", &ksiva_data, Format::Ksiva);
+    let plain_data: Vec<u8> = edge_plain.join(&b'\n').into_iter().collect();
+    check_dual_path("lv_dp_edge_plain", &plain_data, Format::Plain);
   }
 
   // ------------------------------------------------------------ format A
@@ -315,6 +609,28 @@ mod tests {
     let row = ksiva(b"2024-01-01T10:00:00.000   app   LOG_MSG   starts   now");
     assert_row(&row, "10:00:00.000", "app", Level::Msg, "starts   now");
   }
+
+  // ------------------------------------------------------------ interning
+
+  #[test]
+  fn intern_pool_dedups_by_lossy_text() {
+    let mut pool = InternPool::new();
+    let a = pool.intern(b"app/main");
+    let b = pool.intern(b"app/main");
+    let c = pool.intern(b"app/db");
+    assert_eq!(a, b);
+    assert_ne!(a, c);
+    assert_eq!(pool.text(a), "app/main");
+    assert_eq!(pool.text(c), "app/db");
+    // Lossy conversion: the invalid byte folds to U+FFFD in the stored text.
+    let d = pool.intern(b"ap\xffp");
+    assert_eq!(pool.text(d), "ap\u{FFFD}p");
+    // The invalid byte is folded BEFORE the lookup, so it matches the lossy text.
+    let e = pool.intern("ap\u{FFFD}p".as_bytes());
+    assert_eq!(d, e);
+  }
+
+  // ------------------------------------------------------------ level tags
 
   #[test]
   fn a_short_code_levels_all_six() {
@@ -394,15 +710,8 @@ mod tests {
   }
 
   #[test]
-  fn raw_bytes_are_preserved() {
-    let raw: &[u8] = b"2024-01-01T10:00:00.000 app/main LOG_MSG Starting application";
-    let row = ksiva(raw);
-    assert_eq!(row.raw, raw);
-  }
-
-  #[test]
   fn line_number_is_preserved() {
-    let row = parse(Format::Ksiva, 42, b"2024-01-01T10:00:00.000 app LOG_MSG x");
+    let row = rendered(Format::Ksiva, 42, b"2024-01-01T10:00:00.000 app LOG_MSG x");
     assert_eq!(row.line_no, 42);
   }
 

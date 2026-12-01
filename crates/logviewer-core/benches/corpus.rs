@@ -32,7 +32,7 @@ use criterion::{Criterion, Throughput};
 
 use logviewer_core::highlights::{HighlightEngine, Rule, row_spans};
 use logviewer_core::matching::Matcher;
-use logviewer_core::parser::parse;
+use logviewer_core::parser::{InternPool, parse};
 use logviewer_core::scanner::{Scanner, build_offsets, format_from_reader};
 use logviewer_core::visibility::Visibility;
 use logviewer_core::workspace::FileModel;
@@ -115,18 +115,29 @@ fn bench_parse(c: &mut Criterion, label: &str, model: &FileModel) {
   let n = model.line_count() as usize;
   let w = PARSE_WINDOW.min(n);
   let mut g = c.benchmark_group(format!("parse_{label}"));
-  g.throughput(Throughput::Elements(w as u64));
+  g.throughput(Throughput::Elements(
+    u64::try_from(w).expect("window sizes stay under u64::MAX"),
+  ));
+  // One load-shaped parse pass over a byte window: fresh intern tables (the
+  // load interns into fresh pools), lines read from the model's mmap instead
+  // of a per-row raw copy (cx4.1: Row.raw is gone, same per-line parse op).
+  let parse_window = |start: usize| {
+    let end = (start + w).min(n);
+    let mut times = InternPool::new();
+    let mut cats = InternPool::new();
+    for i in start..end {
+      let line_no = u32::try_from(i + 1).expect("line numbers under u32::MAX in benches");
+      black_box(parse(format, line_no, model.line_bytes(i), &mut times, &mut cats));
+    }
+  };
   // Cold: a different window each iteration (caches must not hold its bytes).
   let mut offset = 0usize;
   g.bench_function("window_100k_cold", |b| {
     b.iter_batched(
       || (),
       |()| {
-        let slice = model.rows_slice(offset, w);
+        parse_window(offset);
         offset = if offset + w >= n { 0 } else { offset + w };
-        for row in slice {
-          black_box(parse(format, row.line_no, &row.raw));
-        }
       },
       criterion::BatchSize::PerIteration,
     )
@@ -134,11 +145,7 @@ fn bench_parse(c: &mut Criterion, label: &str, model: &FileModel) {
   // Warm: the same window parsed over and over.
   let fixed = n.saturating_sub(w) / 2;
   g.bench_function("window_100k_warm", |b| {
-    b.iter(|| {
-      for row in model.rows_slice(fixed, w) {
-        black_box(parse(format, row.line_no, &row.raw));
-      }
-    })
+    b.iter(|| parse_window(fixed))
   });
   g.finish();
 }
@@ -170,12 +177,14 @@ fn bench_visibility(c: &mut Criterion, label: &str, model: &FileModel) {
 }
 
 /// One full pass over a visibility cached list, exactly as the shell's
-/// `search_visible_inner` walks it (lossy raw text + matcher per row).
+/// `search_visible_inner` walks it (lossy line text + matcher per row; the
+/// text is served off the model's mmap, cx4.1).
 fn search_pass(model: &FileModel, lines: &[u32], matcher: &Matcher) -> usize {
   let mut hits = 0usize;
   for &line in lines {
-    let row = model.row(line as usize - 1).expect("cached line exists");
-    let text = String::from_utf8_lossy(&row.raw);
+    let index = line as usize - 1; // 1-based line -> 0-based row (contract)
+    let row = model.row(index).expect("cached line exists");
+    let text = model.line_text(index);
     if matcher.matches(&text, row.line_no) {
       hits += 1;
     }
@@ -250,7 +259,8 @@ fn bench_get_rows(c: &mut Criterion, label: &str, model: &FileModel) {
         .iter()
         .map(|&line| {
           let row = model.row(line as usize - 1).expect("cached line exists");
-          (row.time_display.as_str(), row.category.as_str(), row.message.clone())
+          // Display texts come from the intern tables (cx4.1).
+          (model.time_text(row.time_id), model.category_text(row.category_id), row.message.clone())
         })
         .collect();
       black_box(rows)

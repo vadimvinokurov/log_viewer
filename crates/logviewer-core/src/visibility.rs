@@ -158,11 +158,13 @@ impl Visibility {
     let count = model.line_count() as usize;
     for i in 0..count {
       let Some(row) = model.row(i) else { break };
-      let text = String::from_utf8_lossy(&row.raw);
+      // Lossy UTF-8 of the full line, served off the retained mmap; no
+      // allocation when the bytes are valid UTF-8 (§16 stage 1).
+      let text = model.line_text(i);
       let pinned = self.pinned(&text, row.line_no);
       if !pinned
         && !(self.matches_any_filter(&text, row.line_no)
-          && index.row_allowed(self, &row.category))
+          && index.row_allowed(self, model.category_text(row.category_id)))
       {
         continue;
       }
@@ -184,11 +186,11 @@ impl Visibility {
     let count = model.line_count() as usize;
     for i in 0..count {
       let Some(row) = model.row(i) else { break };
-      let text = String::from_utf8_lossy(&row.raw);
+      let text = model.line_text(i);
       let pinned = self.pinned(&text, row.line_no);
       if !pinned
         && !(self.matches_any_filter(&text, row.line_no)
-          && self.category_allowed_reference(&row.category))
+          && self.category_allowed_reference(model.category_text(row.category_id)))
       {
         continue;
       }

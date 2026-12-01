@@ -1,13 +1,18 @@
 //! In-memory file model of one loaded log file: a parsed index over the
 //! scanner, plus category and level rollups (FUNCTIONAL_SPEC §2, §4, §16).
+//!
+//! Stage-1 perf layout (log_viewer2-cx4.1): rows are interned — `Row` holds
+//! ids into the per-field tables, and the mmap (plus the line-offset index)
+//! stays alive in the model so the full line text is served off the mapped
+//! view (`line_bytes` / `line_text`) without a per-row copy.
 
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::Instant;
 
 use crate::format::Format;
-use crate::parser::{Level, Row, UNCATEGORIZED};
-use crate::scanner::Scanner;
+use crate::parser::{InternPool, Level, Row};
+use crate::scanner::{MapEvictor, Scanner};
 
 pub const LEVELS: [Level; 6] = [
   Level::Critical,
@@ -20,21 +25,32 @@ pub const LEVELS: [Level; 6] = [
 
 /// Loaded file: every line parsed once at load; row access is O(1).
 ///
-/// Perf note (§16: hundreds of MB must feel instant; no numeric budgets fixed
-/// in the spec): lazy/incremental parsing is a future optimization in the
-/// perf epic; eager parse is the correctness-first baseline.
+/// Perf note (§16): stage 1 interns `time_display` and `category` and keeps
+/// the mmap instead of a per-row raw copy; stage 2 (log_viewer2-cx4.2) moves
+/// to lazy windows.
 pub struct FileModel {
   format: Format,
   rows: Vec<Row>,
-  /// Distinct full category strings (hierarchical by `/`). Owner decision
-  /// 2026-11-25 (log_viewer2-7u9): no per-category row counting — the tree
-  /// shows checkboxes only, so the load pays one contains-check per row and
-  /// a String allocation per *distinct* path, not per row.
+  /// Interned time-of-day texts, id -> text (first-sighting order).
+  time_table: Vec<String>,
+  /// Interned category paths, id -> text (first-sighting order).
+  category_table: Vec<String>,
+  /// Distinct full category strings (hierarchical by `/`), sorted. Owner
+  /// decision 2026-11-25 (log_viewer2-7u9): no per-category row counting —
+  /// the tree shows checkboxes only.
   categories: BTreeSet<String>,
   /// Row count per level, in LEVELS order.
   levels: [u64; 6],
   /// Byte size of the backing file (UI file slot: "name · size").
   size: u64,
+  /// The retained mapped view (None for an empty file): line text of any
+  /// row is sliced from it on demand, no per-row raw copy (§16 stage 1).
+  mmap: Option<memmap2::Mmap>,
+  /// Line-start byte offsets, parallel to `rows`.
+  offsets: Vec<u64>,
+  /// Sliding-window release driver of the reader walks (every recompute and
+  /// search read the model in ascending row order; see `scanner::MapEvictor`).
+  evictor: MapEvictor,
 }
 
 pub struct LoadStats {
@@ -49,26 +65,44 @@ impl FileModel {
     let format = scanner.format();
     let size = scanner.size();
     let max = scanner.line_count();
+    let mut times = InternPool::new();
+    let mut category_interns = InternPool::new();
     let rows: Vec<Row> = (1..=max)
-      .map(|i| crate::parser::parse(format, line_no(i), scanner.raw_line(i)))
+      .map(|i| {
+        crate::parser::parse(
+          format,
+          line_no(i),
+          scanner.raw_line(i),
+          &mut times,
+          &mut category_interns,
+        )
+      })
       .collect();
     let mut categories = BTreeSet::new();
     let mut levels = [0_u64; 6];
     for row in &rows {
-      let key = if row.category.is_empty() {
-        UNCATEGORIZED
-      } else {
-        &row.category
-      };
+      let key = category_interns.text(row.category_id);
       // No String allocation on the hot path: the set check borrows the
-      // parsed category, only the first sighting of a path allocates.
+      // interned category, only the first sighting of a path allocates.
       if !categories.contains(key) {
         categories.insert(key.to_owned());
       }
       levels[level_index(row.level)] += 1;
     }
+    let (mmap, offsets) = scanner.into_parts();
     Ok((
-      FileModel { format, rows, categories, levels, size },
+      FileModel {
+        format,
+        rows,
+        time_table: times.into_items(),
+        category_table: category_interns.into_items(),
+        categories,
+        levels,
+        size,
+        mmap,
+        offsets,
+        evictor: MapEvictor::new(),
+      },
       LoadStats { elapsed: t0.elapsed() },
     ))
   }
@@ -96,6 +130,38 @@ impl FileModel {
     &self.rows[start..end]
   }
 
+  /// Raw bytes of the 0-based line `i` (terminator-less), served off the
+  /// retained mmap. The 0-based index matches `row(i)`.
+  pub fn line_bytes(&self, i: usize) -> &[u8] {
+    let data = self.data();
+    if let Some(mmap) = &self.mmap
+      && let Some(&start) = self.offsets.get(i)
+    {
+      // The release happens before the slice is taken: the released range
+      // ends at or below this line's start, so the returned slice is always
+      // backed by live pages (see `scanner::MapEvictor`).
+      self.evictor.evict(mmap, i, start);
+    }
+    crate::scanner::line_at(data, &self.offsets, i)
+  }
+
+  /// Full line text of the 0-based line `i`, lossy UTF-8 — the same text the
+  /// §7 engine filters on. Borrowed when the bytes are valid UTF-8: no
+  /// allocation on the hot path (§16 stage 1).
+  pub fn line_text(&self, i: usize) -> std::borrow::Cow<'_, str> {
+    String::from_utf8_lossy(self.line_bytes(i))
+  }
+
+  /// Display text of intern id `id` (from `Row::time_id`).
+  pub fn time_text(&self, id: u32) -> &str {
+    table_text(&self.time_table, id)
+  }
+
+  /// Display text of intern id `id` (from `Row::category_id`).
+  pub fn category_text(&self, id: u32) -> &str {
+    table_text(&self.category_table, id)
+  }
+
   /// Distinct category paths, sorted by full path.
   pub fn categories(&self) -> impl Iterator<Item = &str> + '_ {
     self.categories.iter().map(|path| path.as_str())
@@ -105,6 +171,28 @@ impl FileModel {
   pub fn level_count(&self, level: Level) -> u64 {
     self.levels[level_index(level)]
   }
+
+  /// Distinct interned time texts (§16 diagnostics for the perf epic).
+  pub fn interned_times(&self) -> usize {
+    self.time_table.len()
+  }
+
+  /// Distinct interned category texts (§16 diagnostics for the perf epic).
+  pub fn interned_categories(&self) -> usize {
+    self.category_table.len()
+  }
+
+  /// The mapped view, empty for an empty file. The rows guarantee the index
+  /// range of every accessor that slices it.
+  fn data(&self) -> &[u8] {
+    self.mmap.as_deref().unwrap_or(&[])
+  }
+}
+
+fn table_text(table: &[String], id: u32) -> &str {
+  table
+    .get(usize::try_from(id).unwrap_or(usize::MAX))
+    .map_or("", |s| s.as_str())
 }
 
 fn level_index(level: Level) -> usize {
@@ -136,6 +224,52 @@ mod tests {
     // Mock contract (UI design): the file slot shows "name · 842 MB" — the
     // byte size travels from the load, not a re-read of the path.
     assert_eq!(model.size(), data.len() as u64);
+  }
+
+  #[test]
+  fn line_text_serves_full_lines_from_the_mmap() {
+    let data = b"2024-01-01T10:00:00.000 app/main LOG_MSG a\n2024-01-01T10:00:01.000 app LOG_ERR b\r\n\nlast";
+    let path = temp_file("lv_ws_line_text.log", data);
+    let (model, _) = FileModel::load_path(&path).unwrap();
+    assert_eq!(model.line_count(), 4);
+    assert_eq!(model.line_text(0), "2024-01-01T10:00:00.000 app/main LOG_MSG a");
+    // A CRLF terminator is stripped the same way the scanner strips it.
+    assert_eq!(model.line_text(1), "2024-01-01T10:00:01.000 app LOG_ERR b");
+    assert_eq!(model.line_text(2), "");
+    // The final line without a terminator.
+    assert_eq!(model.line_text(3), "last");
+  }
+
+  #[test]
+  fn interned_display_text_matches_the_parsed_fields() {
+    let data = concat!(
+      "2024-01-01T10:00:00.000 app/main LOG_MSG a\n",
+      "2024-01-01T10:00:00.500 app/main LOG_ERR b\n",
+      "2024-01-01T10:00:03.000 LOG_MSG no category\n",
+    )
+    .as_bytes();
+    let path = temp_file("lv_ws_intern.log", data);
+    let (model, _) = FileModel::load_path(&path).unwrap();
+    let row0 = model.row(0).unwrap();
+    assert_eq!(model.time_text(row0.time_id), "10:00:00.000");
+    assert_eq!(model.category_text(row0.category_id), "app/main");
+    let row1 = model.row(1).unwrap();
+    // Dense repeats share one id: both rows see 10:00:00.000-ish times and
+    // the same category path.
+    assert_eq!(model.time_text(row1.time_id), "10:00:00.500");
+    assert_eq!(row1.category_id, row0.category_id);
+    let row2 = model.row(2).unwrap();
+    // The 4-token line: LOG_MSG is the category token (§3 rule).
+    assert_eq!(model.category_text(row2.category_id), "LOG_MSG");
+  }
+
+  #[test]
+  fn empty_file_model_line_never_slices() {
+    let path = temp_file("lv_ws_empty.log", b"");
+    let (model, _) = FileModel::load_path(&path).unwrap();
+    assert_eq!(model.line_count(), 0);
+    assert_eq!(model.categories().count(), 0);
+    assert!(model.row(0).is_none());
   }
 
   #[test]
@@ -184,14 +318,5 @@ mod tests {
     assert_eq!(model.rows_slice(1, 2).len(), 2);
     assert_eq!(model.rows_slice(4, 10).len(), 2);
     assert_eq!(model.rows_slice(9, 10).len(), 0);
-  }
-
-  #[test]
-  fn empty_file_model() {
-    let path = temp_file("lv_ws_empty.log", b"");
-    let (model, _) = FileModel::load_path(&path).unwrap();
-    assert_eq!(model.line_count(), 0);
-    assert_eq!(model.categories().count(), 0);
-    assert!(model.row(0).is_none());
   }
 }

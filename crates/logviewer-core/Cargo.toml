@@ -9,12 +9,13 @@ memmap2 = "0.9"
 memchr = "2"
 regex = "1"
 fancy-regex = "0.14"
+# madvise(MADV_DONTNEED)/msync(MS_KILLPAGES) for the mapped-page release
+# driver (§16 stage 1); open_bench reads peaks through getrusage.
+libc = "0.2"
 
 [dev-dependencies]
 # Benchmarks over the real corpus (docs/BENCHMARKS.md).
 criterion = "0.5"
-# open_bench example: getrusage for RSS-after-open numbers.
-libc = "0.2"
 
 [[bench]]
 name = "corpus"

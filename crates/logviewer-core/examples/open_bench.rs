@@ -42,6 +42,34 @@ fn main() {
   let _ = writeln!(out, "wall_total_s={:.3}", t0.elapsed().as_secs_f64());
   let _ = writeln!(out, "maxrss_gib={:.2}", maxrss_bytes() as f64 / (1 << 30) as f64);
   let _ = writeln!(out, "lines={}", model.line_count());
+  // Memory-composition diagnostics: row structs + message heap (allocator
+  // chunks, capacity) + offsets + intern tables vs the mapped view (on
+  // darwin the release driver cannot drop mapped pages, so the file size is
+  // a lower bound of the resident view; on linux MADV_DONTNEED frees it).
+  let n = model.line_count() as usize;
+  let mut msg_bytes = 0usize;
+  for row in model.rows_slice(0, n) {
+    msg_bytes += row.message.capacity();
+  }
+  let _ = writeln!(
+    out,
+    "rows_bytes={:.2} msg_heap={:.2} offsets_bytes={:.2} times_bytes={:.2} (GiB)",
+    (n * std::mem::size_of::<logviewer_core::parser::Row>()) as f64 / (1 << 30) as f64,
+    msg_bytes as f64 / (1 << 30) as f64,
+    (n * 8) as f64 / (1 << 30) as f64,
+    (model.interned_times() * (std::mem::size_of::<String>() + 16))
+      as f64
+        / (1 << 30) as f64
+  );
+  // Load-peak diagnostics (peak-so-far is monotonic, so this reads the RSS
+  // the load itself consumed before the measured ops disturb the picture).
+  let _ = writeln!(
+    out,
+    "load_peak_gib={:.2} intern_times={} intern_categories={}",
+    maxrss_bytes() as f64 / (1 << 30) as f64,
+    model.interned_times(),
+    model.interned_categories()
+  );
   for level in [
     Level::Critical,
     Level::Error,

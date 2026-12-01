@@ -133,14 +133,16 @@ pub fn to_load_result(model: &FileModel, load_ms: u32) -> LoadResult {
   }
 }
 
-pub fn to_row_dto(row: &logviewer_core::parser::Row) -> RowDto {
+/// One row of the DTO: display texts come from the model's intern tables and
+/// the raw line from the retained mmap (cx4.1 — `Row` no longer carries them).
+pub fn to_row_dto(model: &FileModel, row: &logviewer_core::parser::Row) -> RowDto {
   RowDto {
     line_no: row.line_no,
-    time_display: row.time_display.clone(),
-    category: row.category.clone(),
+    time_display: model.time_text(row.time_id).to_owned(),
+    category: model.category_text(row.category_id).to_owned(),
     level: level_name(row.level).to_owned(),
     message: row.message.clone(),
-    raw: String::from_utf8_lossy(&row.raw).into_owned(),
+    raw: model.line_text(row.line_no as usize - 1).into_owned(),
     // Highlights are shell state, so the shared mapper starts spanless; the
     // get_rows reader fills the spans in for active rules.
     spans: Vec::new(),
@@ -660,7 +662,7 @@ pub(crate) fn rows_between(
       let row = model
         .row(line as usize - 1)
         .expect("cached visible lines exist in the model");
-      let mut dto = to_row_dto(row);
+      let mut dto = to_row_dto(model, row);
       if has_active {
         dto.spans = row_span_dtos(&hl, row);
       }
@@ -779,10 +781,12 @@ pub(crate) fn search_visible_inner(
   let lines = vis.visible_cache.as_deref().unwrap_or(&[]);
   let mut positions = Vec::new();
   for (idx, &line) in lines.iter().enumerate() {
+    let index = line as usize - 1; // 1-based line -> 0-based row (contract)
     let row = model
-      .row(line as usize - 1)
+      .row(index)
       .expect("cached visible lines exist in the model");
-    let text = String::from_utf8_lossy(&row.raw);
+    // The same lossy line text the §7 engine filters on (from the mmap).
+    let text = model.line_text(index);
     if matcher.matches(&text, row.line_no) {
       positions.push(idx as u32);
     }
@@ -1464,7 +1468,7 @@ mod tests {
         ("trace", 0)
       ]
     );
-    let row = to_row_dto(model.row(1).expect("row 2 exists"));
+    let row = to_row_dto(&model, model.row(1).expect("row 2 exists"));
     assert_eq!(row.line_no, 2);
     assert_eq!(row.level, "error");
     assert_eq!(row.message, "bracketed");
