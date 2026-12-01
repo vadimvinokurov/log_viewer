@@ -13,6 +13,8 @@ fancy-regex = "0.14"
 [dev-dependencies]
 # Benchmarks over the real corpus (docs/BENCHMARKS.md).
 criterion = "0.5"
+# open_bench example: getrusage for RSS-after-open numbers.
+libc = "0.2"
 
 [[bench]]
 name = "corpus"
