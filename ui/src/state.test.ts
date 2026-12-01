@@ -203,6 +203,20 @@ describe("transition slice (spec 2026-12-01-transition-frame)", () => {
     expect(s1.selection).toEqual({ selected: [], anchor: null });
   });
 
+  it("load-success nulls the transition slice (a new file paints streaming)", () => {
+    const frame = { snapshot: snapshot(), window: null };
+    const s0 = appReducer(initialAppState(), { kind: "transition", snapshot: frame.snapshot, frame });
+    expect(s0.transition).not.toBeNull();
+    const s1 = appReducer(s0, {
+      kind: "load-success",
+      load: { format: "plain", lineCount: 2, categories: [], levels: [], loadMs: 5, sizeBytes: 883 },
+      fileName: "other.log",
+    });
+    expect(s1.transition).toBeNull();
+    // The file epoch reset still applies on top.
+    expect(s1.fileEpoch).toBe(1);
+  });
+
   it("the visibility fallback bump nulls the transition slice", () => {
     const frame = { snapshot: snapshot(), window: null };
     const s0 = appReducer(initialAppState(), { kind: "transition", snapshot: frame.snapshot, frame });

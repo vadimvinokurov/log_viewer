@@ -728,6 +728,24 @@ describe("transition frame installs", () => {
     );
   });
 
+  it("capture_anchors_the_first_VISIBLE_row_not_the_overscanned_one", async () => {
+    const { container, ref } = await mountPivot();
+    const handle = ref.current;
+    if (!handle) {
+      throw new Error("harness: no LogTable handle");
+    }
+    // The pivot scrolls to OFF_PX below its row start; the first VISIBLE
+    // row (partially above the top edge, index 297, line 298) anchors —
+    // anchoring the overscanned item[-150] degraded every scrolled
+    // pivot-less toggle to a null capture (final review C1).
+    const capture = await handle.transitionCapture();
+    expect(capture).not.toBeNull();
+    expect(capture!.first).toEqual({ line: 297, offsetRows: 0 });
+    // The pivot at +27 px is still captured on-screen by its px test.
+    expect(capture!.pivot).toEqual({ line: 299, offsetRows: 2 });
+    void container;
+  });
+
   it("band_lands_on_frame_selection_wherever_the_pivot_is", async () => {
     const { container, rerender } = await mountPivot();
     const index = 80; // inside the window at 60

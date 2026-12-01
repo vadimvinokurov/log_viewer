@@ -439,6 +439,14 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
     }
     const items = virtualizer.getVirtualItems();
     const viewportRows = Math.ceil(viewport.clientHeight / ROW_HEIGHT_PX);
+    // The first VISIBLE row — items[0] is the 150-overscan item when the
+    // view is scrolled, and anchoring it degraded every scrolled pivot-less
+    // toggle to a null capture (final review C1). Bottom below the top edge
+    // = on-screen.
+    const firstVisible =
+      items.find(
+        (vi) => vi.index * ROW_HEIGHT_PX + ROW_HEIGHT_PX > viewport.scrollTop,
+      ) ?? items[0];
     const probe = async (index: number, px: number) => {
       const line =
         ChunkPlanner.currentStamped(
@@ -449,13 +457,15 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
       if (line === null) {
         return { line: null, offsetRows: 0 };
       }
-      return { line, offsetRows: Math.round(px / ROW_HEIGHT_PX) };
+      // Math.round(-9/18) = -0; normalize so consumers never see -0.
+      const offsetRows = Math.round(px / ROW_HEIGHT_PX);
+      return { line, offsetRows: offsetRows === 0 ? 0 : offsetRows };
     };
     if (!items.length) {
       return { first: null, pivot: null, viewportRows, overscanRows: TRANSITION_OVERSCAN_ROWS, selectedLines: [] };
     }
-    const firstPx = items[0].index * ROW_HEIGHT_PX - viewport.scrollTop;
-    const first = await probe(items[0].index, firstPx);
+    const firstPx = firstVisible.index * ROW_HEIGHT_PX - viewport.scrollTop;
+    const first = await probe(firstVisible.index, firstPx);
     // Pivot: the selection anchor's row, only while it is painted on screen
     // (the backend repeats the same on-screen test) — uncached anchors probe.
     let pivot: TransitionCapture["pivot"] = null;

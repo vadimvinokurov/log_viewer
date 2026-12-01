@@ -108,8 +108,6 @@ function scenarioStub(): Scenario {
         if (mutated && !frameRequested) {
           probes += 1;
         }
-        // eslint-disable-next-line no-console
-        console.error("GROWS", offset, limit, "mutated=", mutated);
         const seq = mutated ? SEQ_B : SEQ_A;
         return seq.slice(offset, offset + limit).map(rawRow);
       },

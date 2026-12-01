@@ -61,11 +61,18 @@ pub fn compose_plan(
   selected_lines: &[u32],
 ) -> FramePlan {
   // On-screen test in row units — the integer analog of the TS
-  // `offsetPx > -ROW_HEIGHT_PX && offsetPx < viewportPx` (a pivot one row
-  // above the top edge or past the bottom is off-screen).
+  // `offsetPx > -ROW_HEIGHT_PX && offsetPx < viewportPx`. The UI capture
+  // px-gates rows before they cross the wire, so the wire values are the
+  // Math.round buckets: -1 = a row partially above the top edge (TS
+  // accepted), viewport_rows = a row just inside the bottom edge (TS
+  // accepted). Beyond the buckets nothing is on-screen.
+  //
+  // The FIRST row anchors unconditionally when there is no on-screen pivot:
+  // a scrolled pivot-less view must never degrade to a null capture (final
+  // review C1, 2026-12-01) — the gate applies to the pivot only.
   let on_screen =
-    |f: &AnchorFacts| f.offset_rows > -1 && f.offset_rows < viewport_rows as i32;
-  let chosen = pivot.filter(on_screen).or(first.filter(on_screen));
+    |f: &AnchorFacts| f.offset_rows >= -1 && f.offset_rows <= viewport_rows as i32;
+  let chosen = pivot.filter(on_screen).or(first);
   let plan = match chosen {
     None => FramePlan {
       anchor_index: None,
@@ -146,11 +153,27 @@ mod tests {
 
   #[test]
   fn anchor_pivot_off_screen_falls_back() {
-    // offset_rows = -1 fails the on-screen test (> -1): the pivot is above
-    // the viewport top edge; also beyond viewport_rows counts as off-screen.
+    // The UI capture gates the pivot with the px test (offsetPx > -ROW &&
+    // offsetPx < viewportPx) before it probes, so the values that reach the
+    // backend are the rounding buckets: offset_rows = -1 (partially above
+    // the top edge) and viewport_rows (just inside the bottom) are BOTH
+    // still on-screen; beyond them is not.
     let plan = compose(A, af(100, 0), af(106, -1), 20, 2, &[]);
-    assert_eq!(plan.anchor_index, Some(0));
+    assert_eq!(plan.anchor_index, Some(3), "partially visible pivot anchors");
     let plan = compose(A, af(100, 0), af(106, 20), 20, 2, &[]);
+    assert_eq!(plan.anchor_index, Some(3), "bottom-edge pivot anchors");
+    let plan = compose(A, af(100, 0), af(106, 25), 20, 2, &[]);
+    assert_eq!(plan.anchor_index, Some(0), "beyond the bottom falls back");
+  }
+
+  #[test]
+  fn anchor_first_off_screen_still_anchors() {
+    // The TS semantics: pivot wins on-screen, ELSE the first row anchors
+    // unconditionally — the scrolled pivot-less view must not degrade to a
+    // null capture (2026-12-01 final-review C1: the first gate made every
+    // scrolled view fall back to the streaming path).
+    let plan = compose(A, af(100, -150), None, 20, 2, &[]);
+    assert!(plan.captured);
     assert_eq!(plan.anchor_index, Some(0));
   }
 

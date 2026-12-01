@@ -314,6 +314,10 @@ export function appReducer(state: AppState, event: AppEvent): AppState {
         // A new file makes the old snapshot stale; the fresh one arrives
         // right after through the visibility event.
         visibility: null,
+        // The previous file's transition frame must never install over the
+        // fileEpoch reset: the epoch is not bumped here, so an un-nulled
+        // slice would still match the install gate (final review I1).
+        transition: null,
         fileEpoch: state.fileEpoch + 1,
         // §10 action 5: expansion does NOT survive a file reload — it
         // resets to the new file's root-level paths. The rest of the

@@ -711,7 +711,16 @@ export class UiConsole {
         if (request === null) {
           await this.refreshVisibility();
         } else {
-          const frame = await ipc().transitionFrame(request);
+          let frame: import("./state").TransitionFrame | undefined;
+          try {
+            frame = await ipc().transitionFrame(request);
+          } catch {
+            // The backend rejected the composed frame AFTER the mutation
+            // applied: resync through the plain snapshot (the old post-
+            // mutation refetch path; a failing refetch surfaces load-error).
+            await this.refreshVisibility();
+            return this.getSnapshot();
+          }
           this.dispatch({ kind: "transition", snapshot: frame.snapshot, frame });
         }
       } finally {

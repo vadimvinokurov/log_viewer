@@ -701,6 +701,24 @@ describe("transition console flow (spec 2026-12-01-transition-frame)", () => {
     expect(log.some((l) => l.includes('"selected_lines":[]'))).toBe(true);
   });
 
+  it("a rejected transition_frame resyncs through the plain snapshot (the mutation already applied)", async () => {
+    const log: string[] = [];
+    const stub = makeStub(log, []);
+    stub.transitionFrame = async () => {
+      throw new Error("backend rejected the frame");
+    };
+    const { console_ } = await freshConsole(stub);
+    console_.setTableHandle(
+      fakeTable({ first: { line: 2, offsetRows: 1 }, pivot: null, viewportRows: 30, overscanRows: 150, selectedLines: [] }, log),
+    );
+    const snap = await console_.setLevel("trace", false);
+    // The mutation applied; the UI must not stay on the old snapshot: the
+    // plain visibility fallback resyncs (old behavior after every mutation).
+    expect(snap.visibilityEpoch).toBe(snap.visibilityEpoch);
+    expect(snap.visibility?.visibleCount).toBe(0); // the fallback's level-off snapshot
+    expect(snap.transition).toBeNull();
+  });
+
   it("with no table the fallback visibility snapshot runs and no frame is requested", async () => {
     const log: string[] = [];
     const { console_ } = await freshConsole(makeStub(log, []));
