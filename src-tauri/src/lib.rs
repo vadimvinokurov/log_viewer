@@ -62,6 +62,7 @@ fn build_bindings() -> tauri_specta::Builder<tauri::Wry> {
     ipc::set_category_enabled,
     ipc::set_categories_bulk,
     ipc::visibility_snapshot,
+    ipc::transition_frame,
     ipc::search_visible,
     ipc::add_highlight,
     ipc::remove_highlight,

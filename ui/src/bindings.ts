@@ -100,6 +100,14 @@ export const commands = {
 	 */
 	visibilitySnapshot: (options?: InvokeOptions) => __TAURI_INVOKE<VisibilitySnapshotDto_Serialize>("visibility_snapshot", undefined, options),
 	/**
+	 *  One transactional visibility-transition reply (spec
+	 *  2026-12-01-transition-frame): the whole decision runs on the backend in
+	 *  one serialized exchange — snapshot, anchor resolution, the anchor-aligned
+	 *  window and the selection remap. The UI awaits this single future and
+	 *  swaps the painted buffer atomically.
+	 */
+	transitionFrame: (request: TransitionRequestDto_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<TransitionFrameDto_Serialize>("transition_frame", { request }, options),
+	/**
 	 *  Search the VISIBLE sequence (§8): `mode` is one of plain|regex|simple,
 	 *  positions are 0-based visible indexes ascending. An unknown mode is an
 	 *  Err; an empty pattern or an unloaded file return «0 of 0».
@@ -136,6 +144,17 @@ export const commands = {
 };
 
 /* Types */
+/**
+ *  One pre-change viewport fact the UI captured (spec
+ *  2026-12-01-transition-frame): a still-visible row by 1-based file line
+ *  and its viewport-top offset in ROW units — px knowledge never crosses
+ *  the wire (ROW_HEIGHT_PX stays a UI constant).
+ */
+export type AnchorFactsDto = {
+	line: number,
+	offset_rows: number,
+};
+
 export type CategoryPath = {
 	path: string,
 };
@@ -319,6 +338,106 @@ export type SpanDto_Serialize = {
 	len: number,
 	color_index: number,
 	override_color: string | null,
+};
+
+/**
+ *  One transactional visibility-transition reply (spec
+ *  2026-12-01-transition-frame): the POST-change snapshot plus the window
+ *  of the NEW sequence. `window == None` when nothing was captured (no
+ *  mounted viewport) or no file is loaded: the UI then keeps scrollTop and
+ *  refills streaming, exactly as today.
+ */
+export type TransitionFrameDto = TransitionFrameDto_Serialize | TransitionFrameDto_Deserialize;
+
+/**
+ *  One transactional visibility-transition reply (spec
+ *  2026-12-01-transition-frame): the POST-change snapshot plus the window
+ *  of the NEW sequence. `window == None` when nothing was captured (no
+ *  mounted viewport) or no file is loaded: the UI then keeps scrollTop and
+ *  refills streaming, exactly as today.
+ */
+export type TransitionFrameDto_Deserialize = {
+	snapshot: VisibilitySnapshotDto_Deserialize,
+	window?: TransitionWindowDto_Deserialize | null,
+};
+
+/**
+ *  One transactional visibility-transition reply (spec
+ *  2026-12-01-transition-frame): the POST-change snapshot plus the window
+ *  of the NEW sequence. `window == None` when nothing was captured (no
+ *  mounted viewport) or no file is loaded: the UI then keeps scrollTop and
+ *  refills streaming, exactly as today.
+ */
+export type TransitionFrameDto_Serialize = {
+	snapshot: VisibilitySnapshotDto_Serialize,
+	window: TransitionWindowDto_Serialize | null,
+};
+
+/**
+ *  The transition_frame request in one wire object: the captured viewport
+ *  facts plus the viewport geometry in rows and the selection's 1-based
+ *  lines. One argument keeps the wire command and the generated binding at
+ *  one call shape.
+ */
+export type TransitionRequestDto = TransitionRequestDto_Serialize | TransitionRequestDto_Deserialize;
+
+/**
+ *  The transition_frame request in one wire object: the captured viewport
+ *  facts plus the viewport geometry in rows and the selection's 1-based
+ *  lines. One argument keeps the wire command and the generated binding at
+ *  one call shape.
+ */
+export type TransitionRequestDto_Deserialize = {
+	first?: AnchorFactsDto | null,
+	pivot?: AnchorFactsDto | null,
+	viewport_rows: number,
+	overscan_rows: number,
+	selected_lines: number[],
+};
+
+/**
+ *  The transition_frame request in one wire object: the captured viewport
+ *  facts plus the viewport geometry in rows and the selection's 1-based
+ *  lines. One argument keeps the wire command and the generated binding at
+ *  one call shape.
+ */
+export type TransitionRequestDto_Serialize = {
+	first: AnchorFactsDto | null,
+	pivot: AnchorFactsDto | null,
+	viewport_rows: number,
+	overscan_rows: number,
+	selected_lines: number[],
+};
+
+/**
+ *  The anchor-aligned window of the NEW sequence (spec
+ *  2026-12-01-transition-frame): everything the UI installs in one atomic
+ *  swap — anchor resolution, window rows and the remapped selection.
+ */
+export type TransitionWindowDto = TransitionWindowDto_Serialize | TransitionWindowDto_Deserialize;
+
+/**
+ *  The anchor-aligned window of the NEW sequence (spec
+ *  2026-12-01-transition-frame): everything the UI installs in one atomic
+ *  swap — anchor resolution, window rows and the remapped selection.
+ */
+export type TransitionWindowDto_Deserialize = {
+	anchor_index?: number | null,
+	window_start: number,
+	rows: RowDto_Deserialize[],
+	selection: number[],
+};
+
+/**
+ *  The anchor-aligned window of the NEW sequence (spec
+ *  2026-12-01-transition-frame): everything the UI installs in one atomic
+ *  swap — anchor resolution, window rows and the remapped selection.
+ */
+export type TransitionWindowDto_Serialize = {
+	anchor_index: number | null,
+	window_start: number,
+	rows: RowDto_Serialize[],
+	selection: number[],
 };
 
 /**  The single read command's shape (contract, raw snake_case). */

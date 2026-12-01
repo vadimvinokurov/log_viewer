@@ -7,7 +7,7 @@
 //! Commands run as async fns: sync Tauri commands execute on the main thread,
 //! so long loading (§2 non-blocking requirement) must not be sync.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use logviewer_core::format::Format;
 use logviewer_core::settings::Store;
@@ -191,6 +191,51 @@ pub struct VisibilitySnapshotDto {
   pub categories_enabled: Vec<String>,
   /// §9 highlight rules (they survive reloads; opposite of pins).
   pub highlights: Vec<HighlightDto>,
+}
+
+/// One pre-change viewport fact the UI captured (spec
+/// 2026-12-01-transition-frame): a still-visible row by 1-based file line
+/// and its viewport-top offset in ROW units — px knowledge never crosses
+/// the wire (ROW_HEIGHT_PX stays a UI constant).
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+pub struct AnchorFactsDto {
+  pub line: u32,
+  pub offset_rows: i32,
+}
+
+/// The transition_frame request in one wire object: the captured viewport
+/// facts plus the viewport geometry in rows and the selection's 1-based
+/// lines. One argument keeps the wire command and the generated binding at
+/// one call shape.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+pub struct TransitionRequestDto {
+  pub first: Option<AnchorFactsDto>,
+  pub pivot: Option<AnchorFactsDto>,
+  pub viewport_rows: u32,
+  pub overscan_rows: u32,
+  pub selected_lines: Vec<u32>,
+}
+
+/// The anchor-aligned window of the NEW sequence (spec
+/// 2026-12-01-transition-frame): everything the UI installs in one atomic
+/// swap — anchor resolution, window rows and the remapped selection.
+#[derive(Debug, Clone, Serialize, specta::Type)]
+pub struct TransitionWindowDto {
+  pub anchor_index: Option<u32>,
+  pub window_start: u32,
+  pub rows: Vec<RowDto>,
+  pub selection: Vec<u32>,
+}
+
+/// One transactional visibility-transition reply (spec
+/// 2026-12-01-transition-frame): the POST-change snapshot plus the window
+/// of the NEW sequence. `window == None` when nothing was captured (no
+/// mounted viewport) or no file is loaded: the UI then keeps scrollTop and
+/// refills streaming, exactly as today.
+#[derive(Debug, Clone, Serialize, specta::Type)]
+pub struct TransitionFrameDto {
+  pub snapshot: VisibilitySnapshotDto,
+  pub window: Option<TransitionWindowDto>,
 }
 
 /// Shell metadata for one core `Criterion`: the engine stores only the
@@ -516,13 +561,25 @@ pub(crate) fn visibility_snapshot_inner(
   let file = file.lock().map_err(|_| lock_err())?;
   let mut vis = vis.lock().map_err(|_| lock_err())?;
   let counts = vis.ensure_visible_cache(file.as_ref());
+  let visible_count = vis
+    .visible_cache
+    .as_ref()
+    .map_or(0, |lines| lines.len()) as u32;
   let hl = hl.lock().map_err(|_| lock_err())?;
-  let highlights = highlight_dtos(&hl);
-  Ok(VisibilitySnapshotDto {
-    visible_count: vis
-      .visible_cache
-      .as_ref()
-      .map_or(0, |lines| lines.len()) as u32,
+  Ok(visibility_snapshot_locked(visible_count, counts, &vis, &hl))
+}
+
+/// The snapshot body under taken guard(s): shared verbatim by the read
+/// command and `transition_frame_inner` (the transition reply embeds the
+/// same snapshot shape).
+fn visibility_snapshot_locked(
+  visible_count: u32,
+  counts: [u64; 6],
+  vis: &VisibilityState,
+  hl: &HighlightShellState,
+) -> VisibilitySnapshotDto {
+  VisibilitySnapshotDto {
+    visible_count,
     levels: level_order()
       .into_iter()
       .enumerate()
@@ -555,8 +612,8 @@ pub(crate) fn visibility_snapshot_inner(
       })
       .collect(),
     categories_enabled: vis.vis.categories_enabled().iter().cloned().collect(),
-    highlights,
-  })
+    highlights: highlight_dtos(hl),
+  }
 }
 
 /// A window of the VISIBLE sequence (contract; §4: `offset` indexes rows
@@ -575,11 +632,25 @@ pub(crate) fn get_rows_inner(
   };
   let mut vis = vis.lock().map_err(|_| lock_err())?;
   vis.ensure_visible_lines(Some(model));
-  let hl = hl.lock().map_err(|_| lock_err())?;
   let lines = vis.visible_cache.as_deref().unwrap_or(&[]);
   let start = (offset as usize).min(lines.len());
   let end = start.saturating_add(limit as usize).min(lines.len());
+  rows_between(lines, start, end, model, hl)
+}
+
+/// Rows `[start, end)` of the visible-sequence line list, with the §9 span
+/// filling for active highlight rules — shared verbatim by get_rows and the
+/// transition frame's window. Locks `hl` itself (file→vis are already held
+/// by the caller; the hl lock comes last, as everywhere the three are taken).
+pub(crate) fn rows_between(
+  lines: &[u32],
+  start: usize,
+  end: usize,
+  model: &FileModel,
+  hl: &HighlightState,
+) -> Result<Vec<RowDto>, String> {
   let window = lines.get(start..end).unwrap_or(&[]);
+  let hl = hl.lock().map_err(|_| lock_err())?;
   // A cheap guard first: with no active rule every row gets an empty spans
   // list (to_row_dto default) and nothing else is computed.
   let has_active = hl.engine.rules().iter().any(|h| h.enabled);
@@ -596,6 +667,65 @@ pub(crate) fn get_rows_inner(
       dto
     })
     .collect::<Vec<_>>())
+}
+
+/// The whole transition decision in one transaction (spec
+/// 2026-12-01-transition-frame): one lock sequence file→vis→hl composes the
+/// snapshot of the post-change state AND the anchor-aligned window of the
+/// new visible sequence (rows + remapped selection) via the core's pure
+/// `compose_plan`. No probes, no per-round-trip seams: the UI awaits this
+/// one reply and swaps atomically.
+pub(crate) fn transition_frame_inner(
+  request: &TransitionRequestDto,
+  file: &FileState,
+  vis: &VisState,
+  hl: &HighlightState,
+) -> Result<TransitionFrameDto, String> {
+  let TransitionRequestDto {
+    first,
+    pivot,
+    viewport_rows,
+    overscan_rows,
+    selected_lines,
+  } = request.clone();
+  let file = file.lock().map_err(|_| lock_err())?;
+  let mut vis = vis.lock().map_err(|_| lock_err())?;
+  let counts = vis.ensure_visible_cache(file.as_ref());
+  let visible_count = vis
+    .visible_cache
+    .as_ref()
+    .map_or(0, |lines| lines.len()) as u32;
+  let hl_guard = hl.lock().map_err(|_| lock_err())?;
+  let snapshot = visibility_snapshot_locked(visible_count, counts, &vis, &hl_guard);
+  // The snapshot is built; drop the hl guard before the window's span
+  // reader — rows_between takes its own hl lock and the mutex is NOT
+  // reentrant (a held guard here would self-deadlock the test suite).
+  drop(hl_guard);
+  let lines: &[u32] = vis.visible_cache.as_deref().unwrap_or(&[]);
+  let plan = logviewer_core::transition::compose_plan(
+    lines,
+    first.map(|f| logviewer_core::transition::AnchorFacts {
+      line: f.line,
+      offset_rows: f.offset_rows,
+    }),
+    pivot.map(|f| logviewer_core::transition::AnchorFacts {
+      line: f.line,
+      offset_rows: f.offset_rows,
+    }),
+    viewport_rows as usize,
+    overscan_rows as usize,
+    &selected_lines,
+  );
+  let window = match (plan.captured, file.as_ref()) {
+    (true, Some(model)) => Some(TransitionWindowDto {
+      anchor_index: plan.anchor_index.map(|i| i as u32),
+      window_start: plan.window_start as u32,
+      rows: rows_between(lines, plan.window_start, plan.window_end, model, hl)?,
+      selection: plan.selection.iter().map(|&i| i as u32).collect(),
+    }),
+    _ => None,
+  };
+  Ok(TransitionFrameDto { snapshot, window })
 }
 
 // ------------------------------------------------------------- search (§8)
@@ -1066,6 +1196,22 @@ pub async fn get_rows(
   hl: tauri::State<'_, HighlightState>,
 ) -> Result<Vec<RowDto>, String> {
   get_rows_inner(offset, limit, &state, &vis, &hl)
+}
+
+/// One transactional visibility-transition reply (spec
+/// 2026-12-01-transition-frame): the whole decision runs on the backend in
+/// one serialized exchange — snapshot, anchor resolution, the anchor-aligned
+/// window and the selection remap. The UI awaits this single future and
+/// swaps the painted buffer atomically.
+#[tauri::command]
+#[specta::specta]
+pub async fn transition_frame(
+  request: TransitionRequestDto,
+  state: tauri::State<'_, FileState>,
+  vis: tauri::State<'_, VisState>,
+  hl: tauri::State<'_, HighlightState>,
+) -> Result<TransitionFrameDto, String> {
+  transition_frame_inner(&request, &state, &vis, &hl)
 }
 
 /// Add a text filter, enabled (§10.1: a new filter starts checked).
@@ -1736,6 +1882,128 @@ fn history_roundtrip_and_persistence() {
     assert!(get_rows_inner(0, 5, &empty_file, &empty_vis, &empty_hl)
       .unwrap()
       .is_empty());
+  }
+
+  // ------------------------------------------------------- transition_frame
+  // (spec 2026-12-01-transition-frame: one transactional reply = snapshot +
+  // anchor-aligned window of the NEW sequence + remapped selection).
+
+  #[test]
+  fn transition_anchor_window_and_selection() {
+    let (file, vis, hl) = bridge(MIX, "transition_window");
+    // Pre-change: anchor row = line 2 (index 1), one row above it visible.
+    // The change hides app/main (lines 1 and 2): the sequence post-change is
+    // [3, 4, 5, 6]. The capture's facts still address the pre-change view.
+    set_category_enabled_inner(&vis, "app/main", false).unwrap();
+    let frame = transition_frame_inner(
+      &TransitionRequestDto {
+        first: Some(AnchorFactsDto { line: 2, offset_rows: 0 }),
+        pivot: None,
+        viewport_rows: 2,
+        overscan_rows: 1,
+        selected_lines: vec![2, 3],
+      },
+      &file,
+      &vis,
+      &hl,
+    )
+    .unwrap();
+    assert_eq!(frame.snapshot.visible_count, 4);
+    // Line 2 hidden: the anchor continues onto line 3 (index 0) — Review
+    // Focus 1/2: hidden anchor lines resolve, not drop.
+    let window = frame.window.expect("a capture gets a window");
+    assert_eq!(window.anchor_index, Some(0));
+    assert_eq!(window.window_start, 0);
+    // selected 2 (hidden) continues onto 3; selected 3 hits; they dedupe.
+    assert_eq!(window.selection, vec![0]);
+    assert_eq!(
+      window.rows.iter().map(|r| r.line_no).collect::<Vec<_>>(),
+      vec![3, 4, 5]
+    );
+  }
+
+  #[test]
+  fn transition_null_capture_no_window() {
+    let (file, vis, hl) = bridge(MIX, "transition_null");
+    let frame = transition_frame_inner(
+      &TransitionRequestDto {
+        first: None,
+        pivot: None,
+        viewport_rows: 2,
+        overscan_rows: 1,
+        selected_lines: vec![],
+      },
+      &file,
+      &vis,
+      &hl,
+    )
+    .unwrap();
+    // No capture: the snapshot still answers, but nothing may be installed.
+    assert_eq!(frame.snapshot.visible_count, 6);
+    assert!(frame.window.is_none());
+  }
+
+  #[test]
+  fn transition_equal_count_change() {
+    let (file, vis, hl) = bridge(MIX, "transition_equal");
+    // Review Focus 5: a change that keeps the count equal (trace holds zero
+    // rows) must still produce a fresh window — no count shortcut.
+    set_level_enabled_inner(&vis, "trace", false).unwrap();
+    let frame = transition_frame_inner(
+      &TransitionRequestDto {
+        first: Some(AnchorFactsDto { line: 1, offset_rows: 0 }),
+        pivot: None,
+        viewport_rows: 2,
+        overscan_rows: 1,
+        selected_lines: vec![],
+      },
+      &file,
+      &vis,
+      &hl,
+    )
+    .unwrap();
+    assert_eq!(frame.snapshot.visible_count, 6);
+    let trace = frame
+      .snapshot
+      .levels
+      .iter()
+      .find(|l| l.level == "trace")
+      .unwrap();
+    assert!(!trace.enabled);
+    let window = frame.window.expect("equal-count change still installs");
+    assert_eq!(window.window_start, 0);
+    // viewport 2 + overscan 1 on both sides = rows 1..=3.
+    assert_eq!(
+      window.rows.iter().map(|r| r.line_no).collect::<Vec<_>>(),
+      vec![1, 2, 3]
+    );
+  }
+
+  #[test]
+  fn transition_rows_carry_spans_when_highlight_active() {
+    let (file, vis, hl) = bridge(MIX, "transition_spans");
+    add_highlight_inner(&hl, "plain", "failed").unwrap(); // line 1
+    let frame = transition_frame_inner(
+      &TransitionRequestDto {
+        first: Some(AnchorFactsDto { line: 1, offset_rows: 0 }),
+        pivot: None,
+        viewport_rows: 3,
+        overscan_rows: 1,
+        selected_lines: vec![],
+      },
+      &file,
+      &vis,
+      &hl,
+    )
+    .unwrap();
+    let window = frame.window.unwrap();
+    // viewport 3 + overscan 1 on both sides (first_visible 0 clamps to 0).
+    assert_eq!(window.rows.len(), 4);
+    assert!(
+      !window.rows[0].spans.is_empty(),
+      "the highlighted row's spans fill in"
+    );
+    assert!(window.rows[1].spans.is_empty());
   }
 
   // ------------------------------------------------------------- search
