@@ -66,6 +66,68 @@ describe("loadFile normalization", () => {
   });
 });
 
+
+describe("transitionFrame normalization (spec 2026-12-01-transition-frame)", () => {
+  it("normalizes the RAW frame to camelCase and JS-index spans, one shot", async () => {
+    // "тайм" is 4 non-ASCII chars = 8 UTF-8 bytes; the raw span points at
+    // byte 9 inside "timeout here" -> JS index 5.
+    installStub({
+      ...emptyRaw(),
+      transitionFrame: async () => ({
+        snapshot: RAW_SNAPSHOT,
+        window: {
+          anchor_index: 42,
+          window_start: 10,
+          rows: [
+            {
+              line_no: 11,
+              time_display: "12:00:00.000",
+              category: "app",
+              level: "msg",
+              message: "таймout here",
+              raw: "raw",
+              spans: [{ start: 9, len: 6, color_index: 1, override_color: null }],
+            },
+          ],
+          selection: [5, 9],
+        },
+      }),
+    });
+    const frame = await ipc().transitionFrame({
+      first: { line: 11, offset_rows: 0 },
+      pivot: null,
+      viewport_rows: 20,
+      overscan_rows: 150,
+      selected_lines: [1, 2],
+    });
+    expect(frame.snapshot.visibleCount).toBe(4213);
+    expect(frame.snapshot.categoriesEnabled).toEqual(["app/main/db", "app"]);
+    expect(frame.window).not.toBeNull();
+    expect(frame.window!.anchorIndex).toBe(42);
+    expect(frame.window!.windowStart).toBe(10);
+    expect(frame.window!.rows[0].spans).toEqual([
+      { start: 5, len: 6, color_index: 1, override_color: null },
+    ]);
+    expect(frame.window!.selection).toEqual([5, 9]);
+  });
+
+  it("passes a null window through (no capture => nothing installs)", async () => {
+    installStub({
+      ...emptyRaw(),
+      transitionFrame: async () => ({ snapshot: RAW_SNAPSHOT, window: null }),
+    });
+    const frame = await ipc().transitionFrame({
+      first: null,
+      pivot: null,
+      viewport_rows: 20,
+      overscan_rows: 150,
+      selected_lines: [],
+    });
+    expect(frame.snapshot.visibleCount).toBe(4213);
+    expect(frame.window).toBeNull();
+  });
+});
+
 describe("visibilitySnapshot normalization", () => {
   it("renames the RAW fields to the camelCase UI shape", async () => {
     installStub({ ...emptyRaw(), visibilitySnapshot: async () => RAW_SNAPSHOT });
@@ -331,5 +393,8 @@ function emptyRaw(): RawIpc {
       categories_enabled: [],
       highlights: [],
     }),
+    transitionFrame: async () => {
+      throw new Error("not used in this test");
+    },
   };
 }

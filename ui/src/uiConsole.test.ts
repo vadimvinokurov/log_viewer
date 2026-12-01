@@ -54,6 +54,7 @@ function visibilityStub(options: { failMutation?: string } = {}): RawIpc {
   });
   return {
     ...highlightNoops(),
+    transitionFrame: async () => { throw new Error("not used in this test"); },
     pickFile: async () => null,
     loadFile: async () => ({
       format: "plain", line_count: 12, size_bytes: 883, categories: [], levels: [], load_ms: 1,
@@ -182,6 +183,7 @@ function sequenceStub(options: { failMutation?: string } = {}): SequenceStub {
   });
   return {
     ...highlightNoops(),
+    transitionFrame: async () => { throw new Error("not used in this test"); },
     pickFile: async () => null,
     loadFile: async () => ({
       format: "plain", line_count: LINE_COUNT, size_bytes: 883, categories: [], levels: [], load_ms: 1,
@@ -511,6 +513,7 @@ function categoryStub() {
       highlights: [],
       categories_enabled: [...enabled].sort(),
     }),
+    transitionFrame: async () => { throw new Error("not used in this test"); },
     setCategoryCalls: () => calls,
     setCategoryBulkCalls: () => bulkCalls,
   };
@@ -756,6 +759,7 @@ function searchStub(): SearchStub {
       highlights: [],
       categories_enabled: ["app/db"],
     }),
+    transitionFrame: async () => { throw new Error("not used in this test"); },
     searchVisibleCalls: () => calls,
   };
 }
@@ -1104,6 +1108,7 @@ function deferredSearchStub(): DeferredSearchStub {
       highlights: [],
       categories_enabled: ["app/db"],
     }),
+    transitionFrame: async () => { throw new Error("not used in this test"); },
     pending,
   };
 }
@@ -1311,6 +1316,7 @@ function categoryBurstStub(): BurstStub {
       highlights: [],
       categories_enabled: (["a", "b"] as const).filter((c) => applied[c]),
     }),
+    transitionFrame: async () => { throw new Error("not used in this test"); },
     searchInvokes,
   };
 }
@@ -1449,6 +1455,7 @@ describe("pin selection actions (q1f.1, §12)", () => {
           categories_enabled: ["app/db"],
         };
       },
+      transitionFrame: async () => { throw new Error("not used in this test"); },
     };
   }
 
@@ -1729,6 +1736,7 @@ function loadStub(options: {
       servedCounts.push(options.laterCount);
       return snapshot(options.laterCount);
     },
+    transitionFrame: async () => { throw new Error("not used in this test"); },
     servedCounts,
     setLevelCalls,
     releaseFirst: (count: number) => {
@@ -1889,6 +1897,7 @@ describe("console command line (bead 7rf.1, §13/§13.1)", () => {
         })),
         categories_enabled: ["app/db"],
       }),
+      transitionFrame: async () => { throw new Error("not used in this test"); },
     };
   }
 
@@ -2105,6 +2114,7 @@ describe("persistent command history (bead 7rf.2, §13.2)", () => {
         highlights: [],
         categories_enabled: ["app/db"],
       }),
+      transitionFrame: async () => { throw new Error("not used in this test"); },
       historyStore: () => history,
       historyGetCalls: () => getCalls,
     };
@@ -2245,6 +2255,7 @@ describe("console command line live-round (bead 7rf.1, §13.1 branches + error l
         highlights: [],
         categories_enabled: ["app/db"],
       }),
+      transitionFrame: async () => { throw new Error("not used in this test"); },
     };
   }
 
@@ -2353,6 +2364,7 @@ describe("last open dir persistence (bead vk9.2, §2/§15)", () => {
         highlights: [],
         categories_enabled: ["app/db"],
       }),
+      transitionFrame: async () => { throw new Error("not used in this test"); },
       settingsGet: async () => {
         if (options.failSettingsGet) throw new Error("settings read failed");
         return {
@@ -2671,6 +2683,7 @@ describe("column-widths persistence (design 2026-11-25-column-resize)", () => {
         highlights: [],
         categories_enabled: ["app/db"],
       }),
+      transitionFrame: async () => { throw new Error("not used in this test"); },
       settingsGet: async () => ({
         history_size: 20,
         last_open_dir: "",

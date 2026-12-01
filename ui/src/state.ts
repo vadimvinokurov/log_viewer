@@ -110,6 +110,31 @@ export interface AppState {
   columnWidths: ColumnWidths;
   /** §8 search panel (bead 2wu.1). */
   search: SearchState;
+  /** The applied transition frame (spec 2026-12-01-transition-frame): the
+   *  atomic content+position swap the table installs on the epoch bump.
+   *  null when the last visibility change took the streaming fallback or a
+   *  file reload. */
+  transition: TransitionFrameState | null;
+}
+
+/** One transactional visibility-transition reply (spec
+ *  2026-12-01-transition-frame): the post-change snapshot plus the window
+ *  of the NEW sequence the backend composed. Normalized in ipcClient. */
+export interface TransitionFrame {
+  snapshot: VisibilityState;
+  window: {
+    anchorIndex: number | null;
+    windowStart: number;
+    rows: import("./bindings").RowDto[];
+    selection: number[];
+  } | null;
+}
+
+/** The state slice over the applied frame: `epoch` pairs the frame with the
+ *  visibilityEpoch it was applied under (LogTable keys the install). */
+export interface TransitionFrameState {
+  epoch: number;
+  frame: TransitionFrame;
 }
 
 export type AppEvent =
@@ -122,6 +147,10 @@ export type AppEvent =
   | { kind: "selection-range"; index: number }
   | { kind: "selection-remap"; indexes: number[]; anchor: number | null }
   | { kind: "visibility"; snapshot: VisibilityState }
+  // One transactional visibility transition (spec
+  // 2026-12-01-transition-frame): snapshot + frame in ONE event — content,
+  // selection remap and position swap atomically, no probe round trips.
+  | { kind: "transition"; snapshot: VisibilityState; frame: TransitionFrame }
   // §10.1 side panel (rhl.2): pure UI state, no IPC behind the last four.
   | { kind: "panel-toggle" }
   | { kind: "panel-tab"; tab: PanelTab }
@@ -258,6 +287,7 @@ export function initialAppState(): AppState {
     panel: initialPanelState(),
     search: initialSearchState(),
     columnWidths: { ...DEFAULT_COLUMN_WIDTHS },
+    transition: null,
   };
 }
 
@@ -319,7 +349,31 @@ export function appReducer(state: AppState, event: AppEvent): AppState {
     // §7 visibility bridge: mutation actions reapply the refetched snapshot.
     // The selection stays untouched — qt7.3 remaps it by line_no.
     case "visibility":
-      return { ...state, visibility: event.snapshot, visibilityEpoch: state.visibilityEpoch + 1 };
+      return {
+        ...state,
+        visibility: event.snapshot,
+        visibilityEpoch: state.visibilityEpoch + 1,
+        // The streaming fallback (no capture) replaces any frame: the table
+        // must not install a stale one over a plain refill.
+        transition: null,
+      };
+    // One transactional transition (spec 2026-12-01-transition-frame): the
+    // frame installs under the new epoch; with a window the backend's
+    // remap replaces the selection atomically (its contract), without one
+    // the selection is not re-keyed and stays.
+    case "transition":
+      return {
+        ...state,
+        visibility: event.snapshot,
+        visibilityEpoch: state.visibilityEpoch + 1,
+        selection: event.frame.window
+          ? {
+              selected: event.frame.window.selection,
+              anchor: event.frame.window.anchorIndex,
+            }
+          : state.selection,
+        transition: { epoch: state.visibilityEpoch + 1, frame: event.frame },
+      };
     // §10.1 panel transitions (rhl.2): pure UI state.
     case "panel-toggle":
       return { ...state, panel: { ...state.panel, open: !state.panel.open } };

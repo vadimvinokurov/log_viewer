@@ -45,6 +45,29 @@ export interface RawIpc {
   clearHighlights(): Promise<null>;
   /** The single read command of the visibility bridge (§7). */
   visibilitySnapshot(): Promise<import("./bindings").VisibilitySnapshotDto>;
+  /** One transactional visibility-transition reply (spec
+   *  2026-12-01-transition-frame): the request mirrors the RAW IPC object
+   *  exactly (snake_case rows, px never crosses the wire). */
+  transitionFrame(
+    request: RawTransitionRequest,
+  ): Promise<import("./bindings").TransitionFrameDto>;
+}
+
+/** RAW pre-change viewport fact: 1-based file line + viewport-top offset in
+ *  ROW units (the UI's ROW_HEIGHT_PX stays local). */
+export interface RawAnchorFacts {
+  line: number;
+  offset_rows: number;
+}
+
+/** RAW transition_frame request — the captured viewport facts, viewport
+ *  geometry in rows, selection lines (1-based, any order). */
+export interface RawTransitionRequest {
+  first: RawAnchorFacts | null;
+  pivot: RawAnchorFacts | null;
+  viewport_rows: number;
+  overscan_rows: number;
+  selected_lines: number[];
 }
 
 /** Normalized contracts consumed by the UI (camelCase, docs/STACK.md). */
@@ -77,6 +100,10 @@ export interface IpcClient {
   /** §8 search over the visible sequence (bead 2wu.1). */
   searchVisible(mode: string, pattern: string): Promise<SearchMatches>;
   visibilitySnapshot(): Promise<VisibilityState>;
+  /** One transactional visibility-transition reply (spec
+   *  2026-12-01-transition-frame), normalized (the TransitionFrame type
+   *  lives in state.ts beside the other UI shapes). */
+  transitionFrame(request: RawTransitionRequest): Promise<import("./state").TransitionFrame>;
 }
 
 /** Wraps load_file's result into the state-shape LoadInfo. */
@@ -240,6 +267,27 @@ function fromSearch(raw: { total: number; positions: number[] }): SearchMatches 
   return { total: raw.total, positions: [...raw.positions] };
 }
 
+/** One transactional transition reply (spec 2026-12-01-transition-frame):
+ *  the embedded snapshot renames through fromSnapshot, the window rows
+ *  renormalize spans exactly like get_rows (fromChunkRows), and a null
+ *  window passes through as null. */
+function fromTransitionFrame(
+  raw: import("./bindings").TransitionFrameDto,
+): import("./state").TransitionFrame {
+  return {
+    snapshot: fromSnapshot(raw.snapshot),
+    window:
+      raw.window == null
+        ? null
+        : {
+            anchorIndex: raw.window.anchor_index ?? null,
+            windowStart: raw.window.window_start,
+            rows: fromChunkRows(raw.window.rows),
+            selection: [...raw.window.selection],
+          },
+  };
+}
+
 /** Converts the byte offsets of one get_rows chunk's spans (exx.2): each row
  *  is copied with its spans in JS string indexes; a row without spans is
  *  returned unchanged (defensive over older stubs). */
@@ -321,6 +369,9 @@ export const realIpc: RawIpc = {
   async visibilitySnapshot() {
     return commands.visibilitySnapshot();
   },
+  async transitionFrame(request) {
+    return commands.transitionFrame(request);
+  },
 };
 
 /**
@@ -362,6 +413,9 @@ export function ipc(): IpcClient {
     },
     async visibilitySnapshot() {
       return fromSnapshot(await source.visibilitySnapshot());
+    },
+    async transitionFrame(request) {
+      return fromTransitionFrame(await source.transitionFrame(request));
     },
   };
 }

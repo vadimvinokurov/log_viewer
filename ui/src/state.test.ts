@@ -181,6 +181,37 @@ describe("row selection state (§4, qt7.2)", () => {
   });
 });
 
+
+describe("transition slice (spec 2026-12-01-transition-frame)", () => {
+  it("transition installs the snapshot, remapped selection and the frame under one epoch bump", () => {
+    const s0 = appReducer(initialAppState(), { kind: "visibility", snapshot: snapshot() });
+    const frame = {
+      snapshot: snapshot({ visibleCount: 9 }),
+      window: { anchorIndex: 7, windowStart: 3, rows: [], selection: [4, 7] },
+    };
+    const s1 = appReducer(s0, { kind: "transition", snapshot: frame.snapshot, frame });
+    expect(s1.visibilityEpoch).toBe(2);
+    expect(s1.visibility?.visibleCount).toBe(9);
+    expect(s1.selection).toEqual({ selected: [4, 7], anchor: 7 });
+    expect(s1.transition).toEqual({ epoch: 2, frame });
+  });
+
+  it("transition without a window keeps the selection", () => {
+    const frame = { snapshot: snapshot(), window: null };
+    const s1 = appReducer(initialAppState(), { kind: "transition", snapshot: frame.snapshot, frame });
+    expect(s1.visibilityEpoch).toBe(1);
+    expect(s1.selection).toEqual({ selected: [], anchor: null });
+  });
+
+  it("the visibility fallback bump nulls the transition slice", () => {
+    const frame = { snapshot: snapshot(), window: null };
+    const s0 = appReducer(initialAppState(), { kind: "transition", snapshot: frame.snapshot, frame });
+    expect(s0.transition).not.toBeNull();
+    const s1 = appReducer(s0, { kind: "visibility", snapshot: snapshot() });
+    expect(s1.visibilityEpoch).toBe(2);
+    expect(s1.transition).toBeNull();
+  });
+});
 describe("visibility state (§7, dsq.3)", () => {
   it("starts with no visibility snapshot and zero epochs", () => {
     const s = initialAppState();
