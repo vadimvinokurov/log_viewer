@@ -128,6 +128,8 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
   // the rows cache refills mid-mutation — the capture reads the pivot line
   // from here instead of a possibly-stale pivot INDEX.
   const pivotLineRef = useRef<number | null>(null);
+  // Supersedes in-flight pivot-line probes (see the capture below).
+  const pivotCaptureSeqRef = useRef(0);
   useLayoutEffect(() => {
     const pivot = selection.anchor;
     // Gated read (stale entries read as line null); the cache is emptied at
@@ -140,6 +142,29 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
               pivot,
               epochsRef.current.visibility,
             )?.row.line_no ?? null;
+    // Mid-remap capture race (owner repro 2026-12-01): the console's
+    // selection-remap dispatch addresses the NEW sequence while the cache
+    // still holds the old epoch — the gated read misses and a null pivot
+    // line would degrade the NEXT change's anchor to the top row. The remap
+    // derives the anchor index from the pivot line against the backend's
+    // already-mutated sequence, so a 1-row probe at the remapped index
+    // re-derives the same line. Only for a painted view (non-empty cache):
+    // a mount-time capture over an empty cache keeps the plain null (no
+    // probe) — the console's post-load re-dispatch recaptures it. A
+    // superseding capture invalidates the probe.
+    if (pivot !== null && pivotLineRef.current === null && rowsRef.current.size > 0) {
+      const seq = ++pivotCaptureSeqRef.current;
+      void lineAt(pivot).then((line) => {
+        if (seq === pivotCaptureSeqRef.current && line !== null) {
+          pivotLineRef.current = line;
+        }
+      });
+    } else {
+      pivotCaptureSeqRef.current += 1;
+    }
+    // lineAt is a stable []-useCallback declared below; it must not re-run
+    // the capture on its own.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selection]);
   // Current epoch pair in a ref: the in-flight fetch loop cannot read the
   // effect closure for the freshest value once a newer effect has re-run.
@@ -228,6 +253,7 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
     setDisplayCount(rowCount);
     setFrozenRows(null);
     setFrozenSpans(null);
+    setFrozenSelection(null);
     setRows(new Map());
     setSpans(new Map());
     inFlightRef.current = false;
@@ -274,6 +300,17 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
   const [frozenSpans, setFrozenSpans] = useState<
     Map<number, HighlightSpan[]> | null
   >(null);
+  // The freeze-time selection (owner repro 2026-12-01: selection-band
+  // blink): the console's selection-remap dispatch lands AFTER the bump's
+  // freeze has installed, so the live selection indexes address the NEW
+  // sequence while the painted cells are still the PRE-change snapshot.
+  // Painting the band from the live selection over the frozen content
+  // detaches it from the selected row (owner 2026-12-01 screenshots). The
+  // painted selection is captured with the painted rows and spans: painted
+  // content and painted selected-ness swap atomically at the flip.
+  const [frozenSelection, setFrozenSelection] = useState<SelectionState | null>(
+    null,
+  );
   const frozenRef = useRef(false);
   const transitionIdRef = useRef(0);
   // The anchored scrollTop of the flip (see the anchor restore below): the
@@ -291,11 +328,15 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
       frozenRef.current = false;
       setFrozenRows(null);
       setFrozenSpans(null);
+      setFrozenSelection(null);
       setDisplayCount(rowCount);
     } else if (!frozenRef.current) {
       frozenRef.current = true;
       setFrozenRows(new Map(rowsRef.current));
       setFrozenSpans(new Map(spans));
+      // The selection prop of THIS commit is still the pre-remap one: the
+      // console dispatches `visibility` (the bump) before `selection-remap`.
+      setFrozenSelection(selection);
     }
     transitionIdRef.current += 1;
     pendingScrollRef.current = null;
@@ -384,6 +425,7 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
       frozenRef.current = false;
       setFrozenRows(null);
       setFrozenSpans(null);
+      setFrozenSelection(null);
       setDisplayCount(rowCount);
     };
     if (!captured) {
@@ -460,8 +502,12 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
   const virtualItems = virtualizer.getVirtualItems();
   // Painted maps (painted-freeze): during a visibility transition the frozen
   // snapshot serves the cells; every other reader keeps the live maps.
+  // Selected-ness comes from the same snapshot (see frozenSelection): the
+  // live selection can already be the remapped one while the content is
+  // still pre-change — the band would detach from the selected row.
   const paintedRows = frozenRows ?? rows;
   const paintedSpans = frozenSpans ?? spans;
+  const paintedSelection = frozenSelection ?? selection;
 
   // §4/§7: the live anchor ref updates on every layout pass, after the
   // restore step above ran (so a same-commit visibility bump first sees the
@@ -908,7 +954,7 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
           // pre-change snapshot (see paintedRows) — the freeze decides the
           // gating, not the epoch stamp.
           const row = paintedRows.get(vi.index)?.row;
-          const selected = selection.selected.includes(vi.index);
+          const selected = paintedSelection.selected.includes(vi.index);
           return (
             <div
               key={vi.key}

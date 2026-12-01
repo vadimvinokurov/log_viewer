@@ -824,4 +824,106 @@ describe("visibility transition: the pivot never leaves its offset", () => {
     });
     expect(ref.current?.viewport()?.anchor?.line).toBe(GROW_LINE);
   });
+
+  it("mid-freeze remap: the band stays on the painted (frozen) selection until the flip", async () => {
+    // Owner repro 2026-12-01 (screenshots 20.44.2x): the console's
+    // selection-remap dispatch (§4 qt7.3) lands AFTER the visibility bump's
+    // freeze has installed — the painted rows are still the PRE-change
+    // snapshot while the selection indexes are already the remapped
+    // (new-sequence) ones. Painting the band from the live selection over
+    // the frozen content detaches it from the selected row (the blink)
+    // until the flip. The painted selection must be captured with the
+    // freeze, like the painted rows and spans.
+    function selectedBand(): { top: number; line: string } | null {
+      const el = container.querySelector(".row.selected");
+      if (!(el instanceof HTMLElement)) {
+        return null;
+      }
+      const top = Number(
+        /translateY\((-?\d+(?:\.\d+)?)px\)/.exec(el.style.transform)?.[1] ??
+          "-1",
+      );
+      return { top, line: el.querySelector(".cell-line")?.textContent ?? "" };
+    }
+    const { container, ref, rerender } = mountTable({
+      rowCount: SEQ_A.length,
+      selection: { selected: [PIVOT_INDEX], anchor: PIVOT_INDEX },
+    });
+    await act(async () => {
+      resolveRequest(firstRequest(), SEQ_A.map(aRawRow));
+    });
+    const scroll = container.querySelector(".table-scroll");
+    if (!(scroll instanceof HTMLElement)) {
+      throw new Error("harness: .table-scroll not found");
+    }
+    await act(async () => {
+      scroll.scrollTop = SC0;
+      scroll.dispatchEvent(new Event("scroll"));
+      ResizeObserverStub.notifyAll();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    // Baseline: the band is on the pivot line at its old index.
+    expect(selectedBand()).toEqual({
+      top: PIVOT_INDEX * 18 + 18,
+      line: String(PIVOT_LINE),
+    });
+    // Recapture the pivot line (the console's rerender with a cached view).
+    rerender({ selection: { selected: [PIVOT_INDEX], anchor: PIVOT_INDEX } });
+
+    // ---- toggle the replication category off (epoch 2) ----
+    rerender({ rowCount: SEQ_B.length, visibilityEpoch: 2 });
+    // The console's remap dispatch lands while the freeze still serves the
+    // pre-change rows: the band must hold on the pivot's painted position.
+    rerender({ selection: { selected: [PIVOT_B_INDEX], anchor: PIVOT_B_INDEX } });
+    expect(selectedBand()).toEqual({
+      top: PIVOT_INDEX * 18 + 18,
+      line: String(PIVOT_LINE),
+    });
+
+    // Chunk lands under the freeze: the band still holds (frozen paint).
+    await act(async () => {
+      for (const r of h.requests.filter((x) => !x.resolved && x.limit > 1)) {
+        resolveFrom(SEQ_B, r);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(selectedBand()).toEqual({
+      top: PIVOT_INDEX * 18 + 18,
+      line: String(PIVOT_LINE),
+    });
+
+    // Probes resolve: the flip. Fresh content + the remapped selection —
+    // the band lands on the pivot at its NEW anchored position.
+    await act(async () => {
+      for (const r of h.requests.filter((x) => !x.resolved && x.limit === 1)) {
+        resolveFrom(SEQ_B, r);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(scroll.scrollTop).toBe(PIVOT_B_INDEX * 18 - OFF_PX);
+    for (let pass = 0; pass < 20; pass++) {
+      const pending = h.requests.filter((x) => !x.resolved);
+      if (pending.length === 0) {
+        break;
+      }
+      await act(async () => {
+        scroll.dispatchEvent(new Event("scroll"));
+        ResizeObserverStub.notifyAll();
+        for (const r of pending) {
+          resolveFrom(SEQ_B, r);
+        }
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+    }
+    await act(async () => {
+      scroll.dispatchEvent(new Event("scroll"));
+      ResizeObserverStub.notifyAll();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(selectedBand()).toEqual({
+      top: PIVOT_B_INDEX * 18 + 18,
+      line: String(PIVOT_LINE),
+    });
+    expect(ref.current?.viewport()?.anchor?.line).toBe(PIVOT_LINE);
+  });
 });
