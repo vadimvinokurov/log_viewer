@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { installHeadlessConsole } from "./headless";
 import { resolveCommand } from "./cmdline";
 import type { RawIpc } from "./ipcClient";
+import type { TableHandle } from "./uiConsole";
 import type { RowDto, VisibilitySnapshotDto } from "./bindings";
 
 /** The five §9 highlight RAW methods, no-op defaults (exx.2); the highlight
@@ -334,39 +335,75 @@ describe("console visibility actions (dsq.3, §7)", () => {  beforeEach(() => {
   });
 });
 
-describe("selection remap on visibility mutations (§4, qt7.3)", () => {
+describe("selection across transitions (spec 2026-12-01-transition-frame)", () => {
   beforeEach(() => {
     delete (window as unknown as Record<string, unknown>).__ipcStub;
     vi.restoreAllMocks();
   });
 
-  it("re-resolves the selection by line numbers across the mutation", async () => {
-    const { console_ } = await freshConsole(sequenceStub());
+  function captureHandle(
+    request: { selectedLines: number[]; firstLine: number | null; frames?: unknown[] },
+  ): TableHandle {
+    return {
+      scrollToRow: () => {},
+      copy: async () => "",
+      viewport: () => null,
+      transitionCapture: async () => ({
+        // The line facts the capture resolved against the PRE-change cache
+        // (the console passes them on verbatim; unresolved indexes skip).
+        first: request.firstLine === null ? null : { line: request.firstLine, offsetRows: 0 },
+        pivot: null,
+        viewportRows: 30,
+        overscanRows: 150,
+        selectedLines: request.selectedLines,
+      }),
+    };
+  }
+
+  it("with a table capture the selection remap rides the transition request (console probes are gone)", async () => {
+    const requests: { selected_lines: number[] }[] = [];
+    const stub = sequenceStub();
+    stub.transitionFrame = async (request) => {
+      requests.push(request);
+      return {
+        snapshot: {
+          visible_count: 11,
+          levels: [
+            { level: "critical", enabled: true, count: 0 },
+            { level: "error", enabled: true, count: 0 },
+            { level: "warning", enabled: true, count: 0 },
+            { level: "msg", enabled: true, count: 11 },
+            { level: "debug", enabled: true, count: 0 },
+            { level: "trace", enabled: true, count: 0 },
+          ],
+          filters: [],
+          pins: [],
+          categories_enabled: ["app/db"],
+          highlights: [],
+        },
+        window: { anchor_index: 8, window_start: 0, rows: [], selection: [8] },
+      };
+    };
+    const { console_ } = await freshConsole(stub);
     await console_.load("/tmp/log.txt");
-    const s0 = console_.selectRow(9, "click"); // visible[9] = line 10
-    expect(s0.selection.selected).toEqual([9]);
+    console_.selectRow(9, "click"); // visible[9] = line 10 (pre-change)
+    console_.setTableHandle(captureHandle({ selectedLines: [10], firstLine: 10, frames: [] }));
     const s1 = await console_.setLevel("trace", false);
-    // Pre-mutation the console resolved line_no 10; in the new sequence the
-    // only trace line below it is line 4, so line 10 sits at index 8.
+    expect(requests).toHaveLength(1);
+    expect(requests[0].selected_lines).toEqual([10]);
+    // The frame's remap replaces the selection atomically (backend-owned).
     expect(s1.selection).toEqual({ selected: [8], anchor: 8 });
   });
 
-  it("hidden selected rows drop out and coincidental targets do not duplicate", async () => {
+  it("the null-capture fallback keeps the selection untouched", async () => {
     const { console_ } = await freshConsole(sequenceStub());
     await console_.load("/tmp/log.txt");
-    console_.selectRow(3, "click"); // line 4 (trace) -> hidden by the toggle
-    console_.selectRow(99, "toggle"); // line 100 (trace) -> beyond the end
-    console_.selectRow(11, "toggle"); // line 12 (trace) -> resolves to line 5
-    const after = await console_.setLevel("trace", false);
-    // Line 4 continues onto line 5 (index 3); hidden line 12 continues onto
-    // line 13 (index 10); line 100 has no visible line after it and is
-    // dropped (visible-selection contract).
-    // Lines 4 and 12 both continue onto their nearest still-visible line;
-    // line 100 has no visible line after it and is dropped (visible-
-    // selection contract). The anchor is index 11 (line 12, the last
-    // toggle pivot) and follows its remap onto index 10.
-    expect(after.selection.selected).toEqual([3, 10]);
-    expect(after.selection.anchor).toBe(10);
+    const s0 = console_.selectRow(9, "click");
+    expect(s0.selection.selected).toEqual([9]);
+    await console_.setLevel("trace", false);
+    // No mounted viewport: nothing re-keys the selection's index space, and
+    // the next transition's capture re-resolves by line anyway.
+    expect(console_.getSnapshot().selection).toEqual({ selected: [9], anchor: 9 });
   });
 
   it("an empty selection costs zero extra get_rows probes", async () => {
@@ -376,15 +413,6 @@ describe("selection remap on visibility mutations (§4, qt7.3)", () => {
     const before = stub.getRowsCalls();
     await console_.setLevel("trace", false);
     expect(stub.getRowsCalls()).toBe(before);
-  });
-
-  it("a non-empty selection exercises the probe path", async () => {
-    const stub = sequenceStub();
-    const { console_ } = await freshConsole(stub);
-    await console_.load("/tmp/log.txt");
-    console_.selectRow(9, "click");
-    await console_.setLevel("trace", false);
-    expect(stub.getRowsCalls()).toBeGreaterThan(0);
   });
 
   it("a failing mutation keeps the selection untouched (no remap on error)", async () => {
@@ -527,6 +555,180 @@ const TREE_PATHS = [
 ];
 const CATEGORY_TOGGLE_ALL = TREE_PATHS;
 
+
+describe("transition console flow (spec 2026-12-01-transition-frame)", () => {
+  interface RawFrame {
+    snapshot: {
+      visible_count: number;
+      levels: { level: string; enabled: boolean; count: number }[];
+      filters: never[];
+      pins: never[];
+      categories_enabled: string[];
+      highlights: never[];
+    };
+    window: {
+      anchor_index: number | null;
+      window_start: number;
+      rows: never[];
+      selection: never[];
+    } | null;
+  }
+
+  function rawFrame(anchorIndex: number | null, visibleCount = 12): RawFrame {
+    return {
+      snapshot: {
+        visible_count: visibleCount,
+        levels: [
+          { level: "critical", enabled: true, count: 0 },
+          { level: "error", enabled: true, count: 0 },
+          { level: "warning", enabled: true, count: 0 },
+          { level: "msg", enabled: true, count: visibleCount },
+          { level: "debug", enabled: true, count: 0 },
+          { level: "trace", enabled: false, count: 0 },
+        ],
+        filters: [],
+        pins: [],
+        categories_enabled: ["app/db"],
+        highlights: [],
+      },
+      window:
+        anchorIndex === null
+          ? null
+          : { anchor_index: anchorIndex, window_start: 0, rows: [], selection: [] },
+    };
+  }
+
+  function makeStub(log: string[], frames: RawFrame[]): RawIpc {
+    const responses: RawFrame[] = [];
+    let levelOff = false;
+    return {
+      ...highlightNoops(),
+      pickFile: async () => null,
+      loadFile: async () => {
+        throw new Error("not used in this test");
+      },
+      getRows: async () => [],
+      addFilter: async () => null,
+      setFilterEnabled: async () => null,
+      removeFilter: async () => null,
+      addPin: async () => null,
+      setPinEnabled: async () => null,
+      removePin: async () => null,
+      clearPins: async () => null,
+      clearFilters: async () => null,
+      setCategoryEnabled: async () => null,
+      setCategoriesBulk: async () => null,
+      searchVisible: async () => ({ total: 0, positions: [] }),
+      setLevelEnabled: async (level: string, on: boolean) => {
+        log.push(`mutate:${level}:${on}`);
+        levelOff = !on;
+        return null;
+      },
+      transitionFrame: async (request) => {
+        log.push(`frame:${JSON.stringify(request)}`);
+        const next = frames[responses.length] ?? rawFrame(7);
+        responses.push(next);
+        return next;
+      },
+      visibilitySnapshot: async () => ({
+        visible_count: levelOff ? 0 : 12,
+        levels: [
+          { level: "critical", enabled: true, count: 0 },
+          { level: "error", enabled: true, count: 0 },
+          { level: "warning", enabled: true, count: 0 },
+          { level: "msg", enabled: true, count: 12 },
+          { level: "debug", enabled: true, count: 0 },
+          { level: "trace", enabled: !levelOff, count: 0 },
+        ],
+        filters: [],
+        pins: [],
+        categories_enabled: ["app/db"],
+        highlights: [],
+      }),
+    };
+  }
+
+  function fakeTable(capture: unknown, log: string[]): TableHandle {
+    return {
+      scrollToRow: () => {},
+      copy: async () => "",
+      viewport: () => null,
+      transitionCapture: async () => {
+        log.push("capture");
+        return capture as never;
+      },
+    };
+  }
+
+  it("a visibility mutation with a capture = ONE transition event in capture order", async () => {
+    const log: string[] = [];
+    const { console_ } = await freshConsole(makeStub(log, [rawFrame(7, 9)]));
+    console_.setTableHandle(
+      fakeTable(
+        {
+          first: { line: 2, offsetRows: 1 },
+          pivot: null,
+          viewportRows: 30,
+          overscanRows: 150,
+          selectedLines: [2, 3],
+        },
+        log,
+      ),
+    );
+    const snap = await console_.setLevel("trace", false);
+    expect(log).toEqual([
+      "capture",
+      "mutate:trace:false",
+      'frame:{"first":{"line":2,"offset_rows":1},"pivot":null,"viewport_rows":30,"overscan_rows":150,"selected_lines":[2,3]}',
+    ]);
+    expect(snap.transition).toEqual({
+      epoch: snap.visibilityEpoch,
+      frame: { snapshot: snap.visibility, window: { anchorIndex: 7, windowStart: 0, rows: [], selection: [] } },
+    });
+    expect(snap.visibility?.visibleCount).toBe(9);
+  });
+
+  it("an empty selection ships selected_lines [] — pass-through of the capture", async () => {
+    const log: string[] = [];
+    const { console_ } = await freshConsole(makeStub(log, []));
+    console_.setTableHandle(
+      fakeTable(
+        { first: { line: 1, offsetRows: 0 }, pivot: null, viewportRows: 30, overscanRows: 150, selectedLines: [] },
+        log,
+      ),
+    );
+    await console_.setLevel("trace", false);
+    expect(log.some((l) => l.includes('"selected_lines":[]'))).toBe(true);
+  });
+
+  it("with no table the fallback visibility snapshot runs and no frame is requested", async () => {
+    const log: string[] = [];
+    const { console_ } = await freshConsole(makeStub(log, []));
+    const before = (await console_.setLevel("trace", false)).visibilityEpoch;
+    const snap = console_.getSnapshot();
+    expect(snap.visibilityEpoch).toBe(before);
+    expect(snap.transition).toBeNull();
+    expect(log.some((l) => l.startsWith("frame:"))).toBe(false);
+    expect(log.some((l) => l.startsWith("mutate:"))).toBe(true);
+  });
+
+  it("two overlapping mutations serialize: two events, the second frame wins", async () => {
+    const log: string[] = [];
+    const { console_ } = await freshConsole(makeStub(log, [rawFrame(7, 9), rawFrame(8, 9)]));
+    console_.setTableHandle(fakeTable({ first: { line: 1, offsetRows: 0 }, pivot: null, viewportRows: 30, overscanRows: 150, selectedLines: [] }, log));
+    const [a, b] = await Promise.all([
+      console_.setLevel("trace", false),
+      console_.setLevel("error", false),
+    ]);
+    expect(a.transition).not.toBeNull();
+    expect(b.transition!.frame.window!.anchorIndex).toBe(8);
+    // No interleaving: both captures precede their own mutate, both frames
+    // ride the same serialized op queue.
+    expect(log[0]).toBe("capture");
+    expect(log.filter((l) => l.startsWith("capture"))).toHaveLength(2);
+    expect(log.filter((l) => l.startsWith("frame:"))).toHaveLength(2);
+  });
+});
 describe("panel console actions (rhl.2, §10.1)", () => {
   beforeEach(() => {
     delete (window as unknown as Record<string, unknown>).__ipcStub;

@@ -18,8 +18,6 @@ import { commands, type SettingsDto } from "./bindings";
 import { exactPinIdsCovering } from "./pins";
 import { appendHistory, initialCmdlineState, mergeHistory, recallHistory, resolveCommand, type CmdlineState } from "./cmdline";
 import {
-  remapSelection,
-  resolveLineIndex,
   type LineAt,
   type ViewportInfo,
 } from "./viewportAnchoring";
@@ -40,6 +38,16 @@ export interface ConsoleSnapshot {
   selection: { selected: number[]; anchor: number | null };
   /** Latest applied visibility snapshot (§7); null before the first one. */
   visibility: VisibilityState | null;
+  /** The table's refill signal: bumped on every applied snapshot (the
+   *  transition event and the plain fallback alike). */
+  visibilityEpoch: number;
+  /** The applied transition frame (spec 2026-12-01-transition-frame): the
+   *  atomic content+position swap the table installs; null when the last
+   *  change took the streaming fallback. */
+  transition: {
+    epoch: number;
+    frame: import("./state").TransitionFrame;
+  } | null;
   /** §10.1 side panel state (rhl.2). */
   panel: {
     open: boolean;
@@ -208,7 +216,7 @@ const parentDir = (path: string): string => {
   return i > 0 ? path.slice(0, i) : "";
 };
 
-interface TableHandle {
+export interface TableHandle {
   scrollToRow(lineNo: number): void;
   /** Builds the copy text for the selection (loading uncached rows),
    * writes it to the clipboard and returns it for assertions. */
@@ -216,9 +224,26 @@ interface TableHandle {
   /** Current viewport scroll state incl. the live anchor (§4, qt7.3);
    * null while no table is mounted. Assertions use this, never DOM. */
   viewport(): ViewportInfo | null;
+  /** Pre-change capture of the viewport facts one transition needs (spec
+   *  2026-12-01-transition-frame): the first visible row and the on-screen
+   *  pivot (when the selection anchor's row is cached), the viewport
+   *  geometry in rows, and the selection's 1-based lines (uncached indexes
+   *  resolve through 1-row probes; unresolvable ones drop). Null without a
+   *  mounted viewport: the console then takes the plain-snapshot fallback. */
+  transitionCapture(): Promise<TransitionCapture | null>;
 }
 
-class UiConsole {
+/** The capture shape TableHandle.transitionCapture resolves (raw facts
+ *  only — every decision belongs to the backend's compose_plan). */
+export interface TransitionCapture {
+  first: { line: number; offsetRows: number } | null;
+  pivot: { line: number; offsetRows: number } | null;
+  viewportRows: number;
+  overscanRows: number;
+  selectedLines: number[];
+}
+
+export class UiConsole {
   private state: AppState = initialAppState();
   private listeners = new Set<() => void>();
   private table: TableHandle | null = null;
@@ -400,6 +425,11 @@ class UiConsole {
             categoriesEnabled: [...v.categoriesEnabled],
           }
         : null,
+      visibilityEpoch: this.state.visibilityEpoch,
+      transition:
+        this.state.transition === null
+          ? null
+          : { epoch: this.state.transition.epoch, frame: this.state.transition.frame },
       panel: {
         open: this.state.panel.open,
         tab: this.state.panel.tab,
@@ -634,37 +664,42 @@ class UiConsole {
     return row ? row.line_no : null;
   };
 
-  /** Pre-mutation resolve (§4): the selected indexes' and the pivot's line
-   *  numbers against the CURRENT visible sequence, before the mutation's
-   *  refetch makes those indexes stale. */
-  private resolveRemapInput = async (
-    selected: number[],
-  ): Promise<{ lines: number[]; anchorLine: number | null }> => {
-    const lineAt = this.lineAt;
-    const anchor = this.state.selection.anchor;
-    const lines: number[] = [];
-    for (const index of selected) {
-      const line = await lineAt(index);
-      if (line !== null) {
-        lines.push(line);
-      }
+  /** The console's TableHandle (App registers the mounted LogTable). The
+   *  transition capture rides it: facts only, decisions in the backend. */
+  private transitionRequest = async (): Promise<
+    import("./ipcClient").RawTransitionRequest | null
+  > => {
+    const capture = this.table ? await this.table.transitionCapture() : null;
+    if (capture === null) {
+      return null;
     }
-    const anchorLine = anchor === null ? null : await lineAt(anchor);
-    return { lines, anchorLine };
+    return {
+      first:
+        capture.first === null
+          ? null
+          : { line: capture.first.line, offset_rows: capture.first.offsetRows },
+      pivot:
+        capture.pivot === null
+          ? null
+          : { line: capture.pivot.line, offset_rows: capture.pivot.offsetRows },
+      viewport_rows: capture.viewportRows,
+      overscan_rows: capture.overscanRows,
+      selected_lines: capture.selectedLines,
+    };
   };
 
-  /** Runs one visibility mutation, then refetches and applies the snapshot;
-   *  a failed mutation surfaces through the existing error state. With a
-   *  non-empty selection the selection is remapped by line numbers across
-   *  the change (§4, qt7.3); an empty selection costs zero extra IPC.
-   *  The mutating critical section covers the wire calls AND the snapshot
-   *  refetch (the search recompute defers while it is up). */
+  /** Runs one visibility mutation then applies ONE transactional reply (spec
+   *  2026-12-01-transition-frame): the pre-change viewport facts are captured
+   *  before the mutating wire call, and the backend's compose_plan returns
+   *  snapshot + anchor window + selection remap in one `transition` event.
+   *  Without a capture (no mounted viewport) the plain snapshot fallback
+   *  refills streaming, exactly as before the frame protocol. A failed
+   *  mutation surfaces through the existing error state. The mutating
+   *  critical section covers the wire calls AND the reply dispatch (the
+   *  search recompute defers while it is up). */
   private mutateVisibility = (mutator: () => Promise<unknown>): Promise<ConsoleSnapshot> =>
     this.enqueueVisibilityOp(async () => {
-      const selected = [...this.state.selection.selected].sort((a, b) => a - b);
-      const remap = selected.length
-        ? await this.resolveRemapInput(selected)
-        : null;
+      const request = await this.transitionRequest();
       this.mutating += 1;
       try {
         try {
@@ -673,20 +708,14 @@ class UiConsole {
           this.dispatch({ kind: "load-error", message: String(e) });
           return this.getSnapshot();
         }
-        await this.refreshVisibility();
+        if (request === null) {
+          await this.refreshVisibility();
+        } else {
+          const frame = await ipc().transitionFrame(request);
+          this.dispatch({ kind: "transition", snapshot: frame.snapshot, frame });
+        }
       } finally {
         this.mutating -= 1;
-      }
-      if (remap) {
-        const count = this.state.visibility?.visibleCount ?? 0;
-        const lineAt = this.lineAt;
-        const indexes = await remapSelection(remap.lines, count, lineAt);
-        const anchor =
-          remap.anchorLine === null
-            ? null
-            : await resolveLineIndex(remap.anchorLine, count, lineAt);
-        // Hidden pivot: the anchor clears, the remapped indexes stay.
-        this.dispatch({ kind: "selection-remap", indexes, anchor });
       }
       return this.getSnapshot();
     });

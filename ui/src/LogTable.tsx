@@ -16,6 +16,7 @@ import {
 } from "./table";
 import { missingRanges, messageCopyText, rawCopyText } from "./selection";
 import type { SelectionState } from "./selection";
+import type { TransitionCapture } from "./uiConsole";
 import type { PinItem } from "./pins";
 import { pinMenuState } from "./pins";
 import type { ContextMenuProps } from "./ContextMenu";
@@ -44,6 +45,11 @@ import {
 // for the existing import sites.
 export { ROW_HEIGHT_PX };
 
+/** The transition window's prefetched band on each side of the viewport
+ *  (spec 2026-12-01-transition-frame): rows are cheap, the backend builds
+ *  the window in one pass. */
+const TRANSITION_OVERSCAN_ROWS = 150;
+
 export interface LogTableHandle {
   /** Scroll so that the 1-based line number is centered in the viewport. */
   scrollToRow(lineNo: number): void;
@@ -55,6 +61,10 @@ export interface LogTableHandle {
    * selection pivot (2026-11-25). Assertions use this text RPC, never the
    * DOM. Null without a mounted viewport. */
   viewport(): ViewportInfo | null;
+  /** Pre-change capture of the viewport facts one transition needs (spec
+   * 2026-12-01-transition-frame): data plumbing only — every decision is
+   * the backend's compose_plan. Null without a mounted viewport. */
+  transitionCapture(): Promise<TransitionCapture | null>;
 }
 
 interface Props {
@@ -642,14 +652,85 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
     };
   }, []);
 
+  /** §7 transition capture (spec 2026-12-01-transition-frame): the pre-change
+   *  viewport facts, read from the current-epoch cache with 1-row probes for
+   *  the misses. The exact px offsets ride capturePxRef — the install's
+   *  scrollTop derives from them, not from the wire's rounded rows. */
+  const capturePxRef = useRef<{ first: number | null; pivot: number | null }>({
+    first: null,
+    pivot: null,
+  });
+  const transitionCapture = useCallback(async (): Promise<
+    TransitionCapture | null
+  > => {
+    const viewport = scrollRef.current;
+    if (!viewport) {
+      return null;
+    }
+    const items = virtualizer.getVirtualItems();
+    const viewportRows = Math.ceil(viewport.clientHeight / ROW_HEIGHT_PX);
+    const probe = async (index: number, px: number) => {
+      const line =
+        ChunkPlanner.currentStamped(
+          rowsRef.current,
+          index,
+          epochsRef.current.visibility,
+        )?.row.line_no ?? (await lineAt(index));
+      if (line === null) {
+        return { line: null, offsetRows: 0 };
+      }
+      return { line, offsetRows: Math.round(px / ROW_HEIGHT_PX) };
+    };
+    if (!items.length) {
+      return { first: null, pivot: null, viewportRows, overscanRows: TRANSITION_OVERSCAN_ROWS, selectedLines: [] };
+    }
+    const firstPx = items[0].index * ROW_HEIGHT_PX - viewport.scrollTop;
+    const first = await probe(items[0].index, firstPx);
+    // Pivot: the selection anchor's row, only while it is painted on screen
+    // (the backend repeats the same on-screen test) — uncached anchors probe.
+    let pivot: TransitionCapture["pivot"] = null;
+    const anchor = selection.anchor;
+    if (anchor !== null) {
+      const pivotPx = anchor * ROW_HEIGHT_PX - viewport.scrollTop;
+      if (pivotPx > -ROW_HEIGHT_PX && pivotPx < viewport.clientHeight) {
+        const facts = await probe(anchor, pivotPx);
+        if (facts.line !== null) {
+          pivot = { line: facts.line, offsetRows: facts.offsetRows };
+        }
+      }
+    }
+    const selectedLines: number[] = [];
+    for (const index of [...selection.selected].sort((a, b) => a - b)) {
+      const facts = await probe(index, index * ROW_HEIGHT_PX - viewport.scrollTop);
+      if (facts.line !== null) {
+        selectedLines.push(facts.line);
+      }
+    }
+    capturePxRef.current = {
+      first: firstPx,
+      pivot: pivot === null || anchor === null ? null : anchor * ROW_HEIGHT_PX - viewport.scrollTop,
+    };
+    return {
+      first: first.line === null ? null : { line: first.line, offsetRows: first.offsetRows },
+      pivot,
+      viewportRows,
+      overscanRows: TRANSITION_OVERSCAN_ROWS,
+      selectedLines,
+    };
+    // Render-scope reads: virtualizer, selection, lineAt (stable), epochs/rows
+    // via refs. The capture re-reads everything live at call time.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selection, virtualizer, lineAt]);
+
   useImperativeHandle(
     ref,
     () => ({
       scrollToRow,
       copy,
       viewport: viewportInfo,
+      transitionCapture,
     }),
-    [rowCount, copy, scrollToRow, viewportInfo],
+    [rowCount, copy, scrollToRow, viewportInfo, transitionCapture],
   );
 
   // §4: Ctrl+C (also Cmd+C on macOS) copies the selection's raw lines.
