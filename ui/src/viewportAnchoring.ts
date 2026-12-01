@@ -1,10 +1,10 @@
-//! Viewport anchoring on visibility changes (FUNCTIONAL_SPEC §4 last bullet,
-//! bead qt7.3). Pure logic: the table captures an {anchor row, offset} pair
-//! before a filter/level change and restores scrollTop so the same anchor row
-//! sits at the same viewport position afterwards. The visible sequence is
-//! monotonic in line_no, so line→index queries resolve by binary search over
-//! 1-row probes (get_rows(i, 1)) without new IPC shapes (contract dsq.3).
-//! Scroll-to-row centering (§8) reuses resolveLineIndex + anchorScrollTop.
+//! Viewport anchoring helpers for the steady state (FUNCTIONAL_SPEC §4 last
+//! bullet, bead qt7.3). The VISIBILITY TRANSITION itself is the backend frame
+//! protocol now (spec 2026-12-01-transition-frame): the anchor decision,
+//! index resolution and selection remap run on the backend's compose_plan —
+//! the capture/restore/remap TS copies are retired. What stays: the px math
+//! (ROW_HEIGHT_PX) and §8 scroll-to-row's line->index binary search over
+//! 1-row probes (get_rows(i, 1), contract dsq.3) with anchorScrollTop.
 
 export const ROW_HEIGHT_PX = 18; // 13px glyph + 3px breathing (mock 97b7ed7);
 // lives here so the virtualizer offsets and the CSS `.row` height agree —
@@ -37,63 +37,6 @@ export interface ViewportInfo {
   scrollLeft: number;
   anchor: { index: number; line: number } | null;
   anchorOffsetPx: number;
-}
-
-/** Captures the anchor from the current layout pass. A null first-row line
- *  (row not yet in the rows cache) yields null: restore then keeps scrollTop
- *  as-is instead of guessing. offsetPx = first row's start (index*ROW) minus
- *  the current scrollTop. */
-export function captureAnchor(
-  firstVisible: { index: number; line: number | null },
-  scrollTop: number,
-): Anchor | null {
-  if (firstVisible.line === null) {
-    return null;
-  }
-  return {
-    line: firstVisible.line,
-    offsetPx: firstVisible.index * ROW_HEIGHT_PX - scrollTop,
-  };
-}
-
-/** §4/§7 (owner bug report, 2026-11-25): with a selection pivot on screen
- *  the anchor row is the pivot — the selected row must not shift when
- *  categories/filters change (the qt7.3 top-row anchor let rows inserted
- *  above the selection push it out of the viewport). An off-screen pivot,
- *  no selection, or a pivot whose row line is unknown anchor the top
- *  visible row exactly as before (qt7.3) — there is nothing visible around
- *  an off-screen anchor to keep in place, and the table must not jump. */
-export function anchorForChange(
-  top: { index: number; line: number | null },
-  pivot: { index: number; line: number | null } | null,
-  scrollTop: number,
-  viewportPx: number,
-): { index: number; anchor: Anchor } | null {
-  const offset = pivot === null ? 0 : pivot.index * ROW_HEIGHT_PX - scrollTop;
-  const onScreen =
-    pivot !== null &&
-    pivot.line !== null &&
-    offset > -ROW_HEIGHT_PX &&
-    offset < viewportPx;
-  const chosen = onScreen ? pivot : top;
-  const anchor = captureAnchor(chosen, scrollTop);
-  return anchor === null ? null : { index: chosen.index, anchor };
-}
-
-/**
- * The anchor-restore skip-gate (design 2026-11-25-flicker): true when the
- * restore can be skipped entirely — the row at the captured anchor index
- * still carries the anchor line, so keeping scrollTop keeps the anchor row
- * at its captured offset (composition unchanged there). A null
- * (row outside the sequence / not yet loaded) falls through to the full
- * search: at most ONE probe replaces the previous ~log2(count) storm when
- * nothing effectively moved.
- */
-export function anchorUnchanged(
-  lineAtAnchorIndex: number | null,
-  anchorLine: number,
-): boolean {
-  return lineAtAnchorIndex === anchorLine;
 }
 
 /**
@@ -138,27 +81,4 @@ export function anchorScrollTop(
   );
   const target = index === null ? max : index * ROW_HEIGHT_PX - anchor.offsetPx;
   return Math.max(0, Math.min(target, max));
-}
-
-/**
- * Remaps selected 1-based line numbers into the NEW visible sequence (§4
- * bullet: the selection survives filter changes by line number). Each entry
- * resolves through resolveLineIndex; a hidden row cannot resolve back into
- * the visible-index list (the selection contract is about visible rows), so
- * it is dropped - including entries that would resolve onto the same still-
- * visible row (dedupe). Result: sorted, duplicate-free 0-based indexes.
- */
-export async function remapSelection(
-  lineNos: number[],
-  count: number,
-  lineAt: LineAt,
-): Promise<number[]> {
-  const resolved = new Set<number>();
-  for (const line of lineNos) {
-    const index = await resolveLineIndex(line, count, lineAt);
-    if (index !== null) {
-      resolved.add(index);
-    }
-  }
-  return [...resolved].sort((a, b) => a - b);
 }

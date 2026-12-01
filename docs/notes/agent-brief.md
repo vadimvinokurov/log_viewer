@@ -55,3 +55,7 @@ the coordinator must not restate spec semantics in prompts (CLAUDE.md rule 7).
   breaks jsdom config and produces bogus failures.
 - Editing: prefer Write/Edit tools over sed/heredoc; a second failed shell edit means
   rewrite the file (CLAUDE.md rule 7).
+
+## Transition frame protocol (2026-12-01)
+
+A visibility change (categories/filters/levels/pins) is ONE transactional IPC reply now: the backend's `compose_plan` (logviewer-core::transition) resolves the anchor, the window rows and the selection remap; the UI's LogTable installs the frame in one layout effect (rows map replaced wholesale + exact-px anchored scrollTop). **The probe-based transition is retired:** no client-side binary search during visibility changes, no selection-remap console dispatch, no painted-freeze machinery. `lineAt`-style 1-row probing survives only in the steady state (scroll-to-row §8, copy, capture misses). The transition request bundles into one `TransitionRequestDto` object; px (ROW_HEIGHT_PX=18) never crosses the wire — row units only.
