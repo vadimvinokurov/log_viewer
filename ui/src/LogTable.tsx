@@ -164,7 +164,11 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
     count: displayCount,
     getScrollElement: () => scrollRef.current,
     estimateSize: () => ROW_HEIGHT_PX,
-    overscan: 10,
+    // Wide overscan (owner 2026-12-01: visible blank bands while scrubbing
+    // the scrollbar): pre-lay ~900px of rows on each side so the item window
+    // outpaces a fast drag; the rows are fixed-height divs, the extra
+    // layout cost is negligible.
+    overscan: 50,
   });
 
   // Viewport width for the effective column widths (design
