@@ -954,7 +954,20 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
           // pre-change snapshot (see paintedRows) — the freeze decides the
           // gating, not the epoch stamp.
           const row = paintedRows.get(vi.index)?.row;
-          const selected = paintedSelection.selected.includes(vi.index);
+          // The band's race windows (owner repro 2026-12-01 runs 1+2): the
+          // sequence indexes and the painted content re-key at different
+          // times (the console's remap dispatch races the flip in BOTH
+          // orders), so index membership alone detaches the band from the
+          // selected row mid-transition. The anchor row's line_no (captured
+          // at selection time, probe-refreshed on misses) is stable across
+          // every re-keying: match it wherever the row is painted. Index
+          // membership stays the primary and the multi-row path; the pivot
+          // line only WIDENS the band's presence.
+          const selected =
+            paintedSelection.selected.includes(vi.index) ||
+            (paintedSelection.selected.length > 0 &&
+              pivotLineRef.current !== null &&
+              row?.line_no === pivotLineRef.current);
           return (
             <div
               key={vi.key}

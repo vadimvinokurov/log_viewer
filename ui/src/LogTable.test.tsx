@@ -926,4 +926,101 @@ describe("visibility transition: the pivot never leaves its offset", () => {
     });
     expect(ref.current?.viewport()?.anchor?.line).toBe(PIVOT_LINE);
   });
+
+  it("post-flip race: the band follows the pivot line even before the remap lands", async () => {
+    // Owner repro 2026-12-01 round 2 (screenshots 22.48.2x): on a SHRINKING
+    // change the flip wins the console's remap race — the anchor restore
+    // resolves faster than the remap's index probes, so the new content
+    // paints while the selection still holds the OLD-sequence indexes. The
+    // band then sits on the old index (offscreen or a foreign row) until
+    // the remap dispatch lands — the band visibly blinks. The pivot's
+    // line_no, tracked in pivotLineRef, must paint the band on the actual
+    // row wherever it appears: line identity survives every re-keying.
+    function selectedBand(): { top: number; line: string } | null {
+      const el = container.querySelector(".row.selected");
+      if (!(el instanceof HTMLElement)) {
+        return null;
+      }
+      const top = Number(
+        /translateY\((-?\d+(?:\.\d+)?)px\)/.exec(el.style.transform)?.[1] ??
+          "-1",
+      );
+      return { top, line: el.querySelector(".cell-line")?.textContent ?? "" };
+    }
+    const { container, ref, rerender } = mountTable({
+      rowCount: SEQ_A.length,
+      selection: { selected: [PIVOT_INDEX], anchor: PIVOT_INDEX },
+    });
+    await act(async () => {
+      resolveRequest(firstRequest(), SEQ_A.map(aRawRow));
+    });
+    const scroll = container.querySelector(".table-scroll");
+    if (!(scroll instanceof HTMLElement)) {
+      throw new Error("harness: .table-scroll not found");
+    }
+    await act(async () => {
+      scroll.scrollTop = SC0;
+      scroll.dispatchEvent(new Event("scroll"));
+      ResizeObserverStub.notifyAll();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(selectedBand()).toEqual({
+      top: PIVOT_INDEX * 18 + 18,
+      line: String(PIVOT_LINE),
+    });
+    rerender({ selection: { selected: [PIVOT_INDEX], anchor: PIVOT_INDEX } });
+
+    // ---- toggle the replication category off (epoch 2) ----
+    rerender({ rowCount: SEQ_B.length, visibilityEpoch: 2 });
+    // Chunks AND probes resolve (the restore wins the race): the flip lands
+    // on the new geometry while the selection STILL holds the old indexes.
+    await act(async () => {
+      scroll.dispatchEvent(new Event("scroll"));
+      ResizeObserverStub.notifyAll();
+      for (const r of h.requests.filter((x) => !x.resolved)) {
+        resolveFrom(SEQ_B, r);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    for (let pass = 0; pass < 20; pass++) {
+      const pending = h.requests.filter((x) => !x.resolved);
+      if (pending.length === 0) {
+        break;
+      }
+      await act(async () => {
+        scroll.dispatchEvent(new Event("scroll"));
+        ResizeObserverStub.notifyAll();
+        for (const r of pending) {
+          resolveFrom(SEQ_B, r);
+        }
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+    }
+    expect(scroll.scrollTop).toBe(PIVOT_B_INDEX * 18 - OFF_PX);
+
+    // THE RACE WINDOW: fresh content, old indexes. The band must sit on the
+    // pivot's line wherever it is painted — the fresh row at the pivot's
+    // OLD index carries a foreign line today (RED).
+    await act(async () => {
+      scroll.dispatchEvent(new Event("scroll"));
+      ResizeObserverStub.notifyAll();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(selectedBand()).toEqual({
+      top: PIVOT_B_INDEX * 18 + 18,
+      line: String(PIVOT_LINE),
+    });
+
+    // The remap dispatch finally lands: the band holds, and the viewport
+    // anchor re-resolves the pivot (the remap's index is authoritative).
+    rerender({ selection: { selected: [PIVOT_B_INDEX], anchor: PIVOT_B_INDEX } });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(selectedBand()).toEqual({
+      top: PIVOT_B_INDEX * 18 + 18,
+      line: String(PIVOT_LINE),
+    });
+    expect(ref.current?.viewport()?.anchor?.line).toBe(PIVOT_LINE);
+  });
 });
