@@ -206,6 +206,11 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
     plannerRef.current.reset();
     rowsRef.current = new Map(); // mirror cleared in the same flush: a probe
     // started by the anchor restore below must not read the old sequence.
+    // A running painted-freeze ends too: a new file repaints from blank.
+    frozenRef.current = false;
+    transitionIdRef.current += 1;
+    setFrozenRows(null);
+    setFrozenSpans(null);
     setRows(new Map());
     setSpans(new Map());
     inFlightRef.current = false;
@@ -228,6 +233,47 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
   useLayoutEffect(() => {
     plannerRef.current.reset();
     inFlightRef.current = false;
+  }, [visibilityEpoch]);
+
+  // Painted freeze (owner repro 2026-12-01, category-toggle jitter): while a
+  // visibility transition runs, the painted cells serve a SNAPSHOT of the
+  // pre-change maps. New-sequence chunks and anchor-search probes keep
+  // landing into the live maps below, but nothing re-keys the viewport:
+  // without the snapshot the landed chunks repaint foreign lines at the old
+  // indexes before the anchor restore corrects scrollTop (each repaint one
+  // visual jerk, repeated on every rapid toggle). The flip back to the live
+  // maps happens in the restore's continuation, in the same synchronous
+  // block as its scrollTop write — one atomic swap. No captured anchor or an
+  // emptied viewport means nothing can be corrected and no moment is safer
+  // than another: no freeze, the pre-fix streaming applies. The freeze
+  // survives superseding bumps (rapid re-toggles share one snapshot; a
+  // mid-chain flip would re-create exactly the churn it removes).
+  const [frozenRows, setFrozenRows] = useState<Map<number, StampedRow> | null>(
+    null,
+  );
+  const [frozenSpans, setFrozenSpans] = useState<
+    Map<number, HighlightSpan[]> | null
+  >(null);
+  const frozenRef = useRef(false);
+  const transitionIdRef = useRef(0);
+  useLayoutEffect(() => {
+    const cannotAnchor =
+      anchorRef.current === null || virtualizer.getVirtualItems().length === 0;
+    if (cannotAnchor) {
+      // Unfreeze and let the streaming paint; the capture gate resets with
+      // it, so an emptied viewport reports a null live anchor (§4).
+      frozenRef.current = false;
+      setFrozenRows(null);
+      setFrozenSpans(null);
+    } else if (!frozenRef.current) {
+      frozenRef.current = true;
+      setFrozenRows(new Map(rowsRef.current));
+      setFrozenSpans(new Map(spans));
+    }
+    transitionIdRef.current += 1;
+    // `spans` is the current render's map; the rowsRef mirror is updated by
+    // the earlier [rows] layout effect of the same commit.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [visibilityEpoch]);
 
   /** Resolves a visible row's 1-based line_no by index: a current-truth
@@ -285,10 +331,28 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
   // cache at capture time) nothing happens - scrollTop stays as-is; when the
   // anchor line plus everything after it is hidden, index resolves to null
   // and anchorScrollTop sends the viewport to the bottom.
+  // Painted-freeze flip: a transition unfreezes exactly in the continuation
+  // that decided the new scrollTop (skip-gate hit, resolution, or the
+  // no-anchor fallback) — content and position swap in one paint. The
+  // transition id guards the async end against superseding bumps and file
+  // loads (only the latest transition's continuation may flip).
   useLayoutEffect(() => {
     const captured = anchorRef.current;
     const viewport = scrollRef.current;
-    if (!captured || !viewport) {
+    if (!viewport) {
+      return;
+    }
+    const transitionId = transitionIdRef.current;
+    const unfreeze = () => {
+      if (transitionId !== transitionIdRef.current) {
+        return;
+      }
+      frozenRef.current = false;
+      setFrozenRows(null);
+      setFrozenSpans(null);
+    };
+    if (!captured) {
+      unfreeze();
       return;
     }
     let cancelled = false;
@@ -301,6 +365,10 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
       if (
         anchorUnchanged(await lineAt(captured.index), captured.anchor.line)
       ) {
+        if (cancelled) {
+          return;
+        }
+        unfreeze();
         return;
       }
       const index = await resolveLineIndex(
@@ -308,8 +376,11 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
         rowCount,
         lineAt,
       );
-      if (cancelled) {
+      if (cancelled || transitionId !== transitionIdRef.current) {
         return;
+      }
+      if (frozenRef.current) {
+        unfreeze();
       }
       // scrollTop only - horizontal position is never programmatic (§4).
       viewport.scrollTop = anchorScrollTop(
@@ -326,6 +397,10 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
 
   // Visual items of the current layout pass (also the fetch effect's input).
   const virtualItems = virtualizer.getVirtualItems();
+  // Painted maps (painted-freeze): during a visibility transition the frozen
+  // snapshot serves the cells; every other reader keeps the live maps.
+  const paintedRows = frozenRows ?? rows;
+  const paintedSpans = frozenSpans ?? spans;
 
   // §4/§7: the live anchor ref updates on every layout pass, after the
   // restore step above ran (so a same-commit visibility bump first sees the
@@ -336,6 +411,13 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
   // top row rather than anchor a different row by accident.
   useLayoutEffect(() => {
     const viewport = scrollRef.current;
+    // The freeze holds the captured anchor: mid-transition recaptures read
+    // the live maps' re-keyed indexes and would replace a valid pivot anchor
+    // with a stale top-row one (the next toggle would then restore to the
+    // wrong line).
+    if (frozenRef.current) {
+      return;
+    }
     const first = virtualItems[0];
     if (!viewport || !first) {
       anchorRef.current = null;
@@ -648,7 +730,7 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
     if (!row) {
       return "";
     }
-    const rowSpans = spans.get(index);
+    const rowSpans = paintedSpans.get(index);
     if (!rowSpans || rowSpans.length === 0) {
       return row.message;
     }
@@ -761,7 +843,10 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
         {virtualItems.map((vi) => {
           // Painted read, deliberately UNGATED (stale-while-revalidate): the
           // rendered row shows any epoch's entry until the fresh one lands.
-          const row = rows.get(vi.index)?.row;
+          // During a painted-freeze transition the map is the frozen
+          // pre-change snapshot (see paintedRows) — the freeze decides the
+          // gating, not the epoch stamp.
+          const row = paintedRows.get(vi.index)?.row;
           const selected = selection.selected.includes(vi.index);
           return (
             <div

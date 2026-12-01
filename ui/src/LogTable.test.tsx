@@ -505,3 +505,150 @@ describe("LogTable through visibility bumps (task 3, design 2026-11-25-flicker)"
     expect(cellLines(container)).toEqual(paintedSlice(50));
   });
 });
+
+// ---------------------------------------------------------------------------
+// Owner repro 2026-12-01 (category-toggle jitter): with a selection pivot on
+// screen, a visibility change must keep the pivot line on its captured
+// viewport offset through EVERY intermediate paint of the transition. Today
+// the new sequence's chunks land at the old indexes while the anchor restore
+// is still probing, so the pivot row visibly swaps to foreign lines and then
+// the late scrollTop correction jerks the whole table.
+// ---------------------------------------------------------------------------
+
+describe("visibility transition: the pivot never leaves its offset", () => {
+  const SEQ_A: number[] = Array.from({ length: 300 }, (_, i) => i + 1);
+  /** Toggle-off: the replication category hides every 4th line. PIVOT_LINE
+   *  (99) is not divisible by 4 — the pivot row survives the change. */
+  const SEQ_B: number[] = SEQ_A.filter((l) => l % 4 !== 0);
+  const PIVOT_INDEX = 98; // line 99 in SEQ_A
+  const PIVOT_LINE = 99;
+  /** PIVOT_LINE's 0-based SEQ_B index: lines 1..98 hold 24 multiples of 4. */
+  const PIVOT_B_INDEX = 98 - 24; // 74
+  const OFF_PX = 36; // pivot is the 3rd row of the viewport content
+  const SC0 = PIVOT_INDEX * 18 - OFF_PX; // 1728
+
+  const resolveFrom = (seq: number[], request: PendingRequest): void => {
+    resolveRequest(
+      request,
+      seq.slice(request.offset, request.offset + request.limit).map(aRawRow),
+    );
+  };
+
+  /** Painted rows as (painted top px, cell-line text), top from the
+   *  translateY transform (vi.start + header slack). */
+  function paintedRows(container: HTMLElement): { top: number; line: string }[] {
+    return Array.from(container.querySelectorAll(".row"), (el) => ({
+      top: Number(
+        /translateY\((-?\d+(?:\.\d+)?)px\)/.exec(
+          (el as HTMLElement).style.transform,
+        )?.[1] ?? "-1",
+      ),
+      line: el.querySelector(".cell-line")?.textContent ?? "",
+    }));
+  }
+
+  /** The cell-line painted at the captured content offset (the anchor's
+   *  offsetPx convention: painted top = index*ROW + header slack). */
+  function lineAtOffset(
+    container: HTMLElement,
+    scrollTop: number,
+    offPx: number,
+  ): string | null {
+    const topPx = scrollTop + offPx + 18;
+    const row = paintedRows(container).find((r) => Math.abs(r.top - topPx) < 0.5);
+    return row ? row.line : null;
+  }
+
+  it("keeps the pivot on its captured offset through every intermediate paint", async () => {
+    const { container, ref, rerender } = mountTable({
+      rowCount: SEQ_A.length,
+      selection: { selected: [PIVOT_INDEX], anchor: PIVOT_INDEX },
+    });
+    await act(async () => {
+      resolveRequest(firstRequest(), SEQ_A.map(aRawRow));
+    });
+    const scroll = container.querySelector(".table-scroll");
+    if (!(scroll instanceof HTMLElement)) {
+      throw new Error("harness: .table-scroll not found");
+    }
+    await act(async () => {
+      scroll.scrollTop = SC0;
+      scroll.dispatchEvent(new Event("scroll"));
+      ResizeObserverStub.notifyAll();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    // Baseline: the pivot paints at its captured offset.
+    expect(lineAtOffset(container, SC0, OFF_PX)).toBe(String(PIVOT_LINE));
+
+    // The console re-dispatches the (unchanged) selection once the rows are
+    // cached — that is what makes pivotLineRef read the pivot's line; at a
+    // mount-time selection the cache was still empty.
+    rerender({ selection: { selected: [PIVOT_INDEX], anchor: PIVOT_INDEX } });
+
+    // ---- toggle the replication category off (epoch 2) ----
+    rerender({ rowCount: SEQ_B.length, visibilityEpoch: 2 });
+
+    // 1. Before anything resolves, the stale-while-revalidate rows keep the
+    //    pivot exactly where it was.
+    expect(lineAtOffset(container, SC0, OFF_PX)).toBe(String(PIVOT_LINE));
+
+    // 2. The new sequence's covering chunk lands (probes still in flight):
+    //    the pivot must STILL be on its offset — no churn frame.
+    await act(async () => {
+      for (const r of h.requests.filter((x) => !x.resolved && x.limit > 1)) {
+        resolveFrom(SEQ_B, r);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(lineAtOffset(container, SC0, OFF_PX)).toBe(String(PIVOT_LINE));
+
+    // 3. The anchor search's probes resolve and the restore repositions:
+    //    wherever the viewport stands NOW, the pivot line paints at its
+    //    captured offset in the same frame as the scroll write.
+    await act(async () => {
+      for (const r of h.requests.filter((x) => !x.resolved && x.limit === 1)) {
+        resolveFrom(SEQ_B, r);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    // The restore resolved the pivot's new index and wrote the anchored
+    // scrollTop — PIVOT_B_INDEX*18 - OFF_PX.
+    expect(scroll.scrollTop).toBe(PIVOT_B_INDEX * 18 - OFF_PX);
+    // The webview fires a scroll event for a programmatic write (jsdom does
+    // not) and the virtualizer re-ranges; wherever the viewport stands NOW,
+    // the pivot line paints at its captured offset.
+    await act(async () => {
+      scroll.dispatchEvent(new Event("scroll"));
+      ResizeObserverStub.notifyAll();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(lineAtOffset(container, scroll.scrollTop, OFF_PX)).toBe(
+      String(PIVOT_LINE),
+    );
+
+    // 4. Settled: the anchored position holds at PIVOT_B_INDEX*18 - OFF_PX;
+    //    after the console's remap dispatch the live anchor reports the
+    //    pivot line.
+    for (let pass = 0; pass < 20; pass++) {
+      const pending = h.requests.filter((x) => !x.resolved);
+      if (pending.length === 0) {
+        break;
+      }
+      await act(async () => {
+        for (const r of pending) {
+          resolveFrom(SEQ_B, r);
+        }
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+    }
+    expect(scroll.scrollTop).toBe(PIVOT_B_INDEX * 18 - OFF_PX);
+    expect(lineAtOffset(container, scroll.scrollTop, OFF_PX)).toBe(
+      String(PIVOT_LINE),
+    );
+    rerender({ selection: { selected: [PIVOT_B_INDEX], anchor: PIVOT_B_INDEX } });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(ref.current?.viewport()?.anchor?.line).toBe(PIVOT_LINE);
+  });
+});
