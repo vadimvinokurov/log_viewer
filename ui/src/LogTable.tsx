@@ -151,8 +151,17 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
   // no menu; selection is non-empty when the menu fires its commands).
   const [menuPos, setMenuPos] = useState<{ x: number; y: number } | null>(null);
 
+  // The frozen scroll geometry (owner repro 2026-12-01, OFF-toggle jitter):
+  // during the freeze the virtualizer keeps the PRE-change count. A live
+  // shrink of the inner height lets the webview clamp scrollTop at the bump
+  // itself — the window jumps to the unpainted tail of the file and the
+  // late anchored write jumps again. Frozen geometry means nothing to clamp;
+  // at the unfreeze flip the count and the anchored (clamped) scrollTop land
+  // in one synchronous block — one honest reposition.
+  const [displayCount, setDisplayCount] = useState(rowCount);
+
   const virtualizer = useVirtualizer({
-    count: rowCount,
+    count: displayCount,
     getScrollElement: () => scrollRef.current,
     estimateSize: () => ROW_HEIGHT_PX,
     overscan: 10,
@@ -206,9 +215,11 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
     plannerRef.current.reset();
     rowsRef.current = new Map(); // mirror cleared in the same flush: a probe
     // started by the anchor restore below must not read the old sequence.
-    // A running painted-freeze ends too: a new file repaints from blank.
+    // A running painted-freeze ends too: a new file repaints from blank, and
+    // the frozen scroll geometry returns to the new file's count.
     frozenRef.current = false;
     transitionIdRef.current += 1;
+    setDisplayCount(rowCount);
     setFrozenRows(null);
     setFrozenSpans(null);
     setRows(new Map());
@@ -220,6 +231,9 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
     if (scrollRef.current && scrollRef.current.scrollTop !== 0) {
       scrollRef.current.scrollTop = 0;
     }
+    // rowCount changes together with fileEpoch (the load carries the new
+    // line count); the epoch alone is the intended trigger.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [fileEpoch]);
 
   // Visibility change (§7): get_rows indexes the visible sequence, so the
@@ -257,22 +271,24 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
   const frozenRef = useRef(false);
   const transitionIdRef = useRef(0);
   useLayoutEffect(() => {
-    const cannotAnchor =
-      anchorRef.current === null || virtualizer.getVirtualItems().length === 0;
+    // The incoming rowCount, not the (frozen) virtualizer range, decides the
+    // empty case: a zero count cannot be anchored at all.
+    const cannotAnchor = anchorRef.current === null || rowCount === 0;
     if (cannotAnchor) {
       // Unfreeze and let the streaming paint; the capture gate resets with
       // it, so an emptied viewport reports a null live anchor (§4).
       frozenRef.current = false;
       setFrozenRows(null);
       setFrozenSpans(null);
+      setDisplayCount(rowCount);
     } else if (!frozenRef.current) {
       frozenRef.current = true;
       setFrozenRows(new Map(rowsRef.current));
       setFrozenSpans(new Map(spans));
     }
     transitionIdRef.current += 1;
-    // `spans` is the current render's map; the rowsRef mirror is updated by
-    // the earlier [rows] layout effect of the same commit.
+    // `spans` and `rowCount` are the current render's values; the rowsRef
+    // mirror is updated by the earlier [rows] layout effect of the commit.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [visibilityEpoch]);
 
@@ -350,6 +366,7 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
       frozenRef.current = false;
       setFrozenRows(null);
       setFrozenSpans(null);
+      setDisplayCount(rowCount);
     };
     if (!captured) {
       unfreeze();
@@ -361,7 +378,9 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
       // anchor index still carries the anchor line, keeping scrollTop keeps
       // the anchor row at its captured offset — no search, no probes beyond
       // the one gate probe. An index past the new rowCount probes and gets
-      // null: the gate falls through to the full search below.
+      // null: the gate falls through to the full search below. The re-assert
+      // write also absorbs any clamp the count flip could cause: rows below
+      // the anchor may have vanished even when the anchor line survived.
       if (
         anchorUnchanged(await lineAt(captured.index), captured.anchor.line)
       ) {
@@ -369,6 +388,12 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
           return;
         }
         unfreeze();
+        viewport.scrollTop = anchorScrollTop(
+          captured.index,
+          captured.anchor,
+          rowCount,
+          viewport.clientHeight,
+        );
         return;
       }
       const index = await resolveLineIndex(

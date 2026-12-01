@@ -651,4 +651,89 @@ describe("visibility transition: the pivot never leaves its offset", () => {
     });
     expect(ref.current?.viewport()?.anchor?.line).toBe(PIVOT_LINE);
   });
+
+  it("shrinking change: the frozen scroll geometry holds until the anchored swap", async () => {
+    // Owner repro 2026-12-01, step 2: with only ~1 visible row below the
+    // pivot, the OFF (shrinking) view cannot honor the captured offsetPx —
+    // the pivot line 299 is 2 rows from the end of SEQ_B. Live height
+    // shrink immediately after the bump would let the browser clamp
+    // scrollTop mid-freeze (a window jump to the unpainted tail); the
+    // frozen count must hold the geometry and flip together with scrollTop.
+    const PIVOT_LINE2 = 299; // 299 % 4 !== 0 — survives the filter
+    const PIVOT_A_INDEX = 298; // SEQ_A index of line 299
+    const PIVOT_B_INDEX2 = 298 - 74; // 224: 74 multiples of 4 below line 298
+    const SC2 = PIVOT_A_INDEX * 18 - OFF_PX; // 5328
+    const HEIGHT_A = `${SEQ_A.length * 18 + 18}px`;
+    const HEIGHT_B = `${SEQ_B.length * 18 + 18}px`;
+    // target = 224*18-36 = 3996 > max_new = 3978: clamped reposition.
+    const FINAL_SC = SEQ_B.length * 18 + 18 - 90;
+
+    const { container, ref, rerender } = mountTable({
+      rowCount: SEQ_A.length,
+      selection: { selected: [PIVOT_A_INDEX], anchor: PIVOT_A_INDEX },
+    });
+    await act(async () => {
+      resolveRequest(firstRequest(), SEQ_A.map(aRawRow));
+    });
+    const scroll = container.querySelector(".table-scroll");
+    if (!(scroll instanceof HTMLElement)) {
+      throw new Error("harness: .table-scroll not found");
+    }
+    await act(async () => {
+      scroll.scrollTop = SC2;
+      scroll.dispatchEvent(new Event("scroll"));
+      ResizeObserverStub.notifyAll();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(lineAtOffset(container, SC2, OFF_PX)).toBe(String(PIVOT_LINE2));
+    // Re-dispatch the selection with the cache populated (the console
+    // remap's job) so the pivot — not the top row — is the captured anchor.
+    rerender({ selection: { selected: [PIVOT_A_INDEX], anchor: PIVOT_A_INDEX } });
+
+    // ---- toggle the replication category off (epoch 2) ----
+    rerender({ rowCount: SEQ_B.length, visibilityEpoch: 2 });
+    const inner = container.querySelector(".table-inner");
+    if (!(inner instanceof HTMLElement)) {
+      throw new Error("harness: .table-inner not found");
+    }
+    // 1. The scroll geometry is frozen at the pre-change size — no live
+    //    height shrink, so the browser has nothing to clamp mid-transition.
+    expect(inner.style.height).toBe(HEIGHT_A);
+    expect(lineAtOffset(container, SC2, OFF_PX)).toBe(String(PIVOT_LINE2));
+
+    // 2. The covering chunk lands: paint stays frozen, so does the height.
+    await act(async () => {
+      for (const r of h.requests.filter((x) => !x.resolved && x.limit > 1)) {
+        resolveFrom(SEQ_B, r);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(inner.style.height).toBe(HEIGHT_A);
+    expect(lineAtOffset(container, SC2, OFF_PX)).toBe(String(PIVOT_LINE2));
+
+    // 3. The probes resolve: height + anchored (clamped) scrollTop swap in
+    //    one flush.
+    await act(async () => {
+      for (const r of h.requests.filter((x) => !x.resolved && x.limit === 1)) {
+        resolveFrom(SEQ_B, r);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(scroll.scrollTop).toBe(FINAL_SC);
+    expect(inner.style.height).toBe(HEIGHT_B);
+
+    // 4. Re-ranged: the pivot paints at its clamped offset (54px content
+    //    offset — the view cannot honor the captured 36px near the end).
+    await act(async () => {
+      scroll.dispatchEvent(new Event("scroll"));
+      ResizeObserverStub.notifyAll();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(lineAtOffset(container, FINAL_SC, 54)).toBe(String(PIVOT_LINE2));
+    rerender({ selection: { selected: [PIVOT_B_INDEX2], anchor: PIVOT_B_INDEX2 } });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(ref.current?.viewport()?.anchor?.line).toBe(PIVOT_LINE2);
+  });
 });
