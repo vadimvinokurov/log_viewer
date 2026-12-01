@@ -289,8 +289,8 @@ describe("LogTable baseline behavior (task 2, design 2026-11-25-flicker)", () =>
       container.querySelectorAll(".row .cell-line"),
       (el) => el.textContent ?? "",
     );
-    // 5 viewport rows + 50 overscan = 55 virtualized rows.
-    expect(texts.length).toBe(55);
+    // 5 viewport rows + 150 bottom overscan at scrollTop 0 (no rows above).
+    expect(texts.length).toBe(VIEWPORT_ROWS + 150);
     expect(texts.slice(0, VIEWPORT_ROWS)).toEqual(["1", "2", "3", "4", "5"]);
     expect(texts).toEqual(
       Array.from({ length: texts.length }, (_, i) => String(i + 1)),
@@ -329,9 +329,9 @@ describe("LogTable baseline behavior (task 2, design 2026-11-25-flicker)", () =>
 
 describe("LogTable through visibility bumps (task 3, design 2026-11-25-flicker)", () => {
   /** The initial mount paints rowCount = 1000 rows of lines 1..1000; with a
-   *  5-row viewport + 50 overscan the painted slice is lines 1..55. */
+   *  5-row viewport + 150 overscan the painted slice is lines 1..155. */
   const paintedSlice = (offset: number): string[] =>
-    Array.from({ length: VIEWPORT_ROWS + 50 }, (_, i) => String(offset + i + 1));
+    Array.from({ length: VIEWPORT_ROWS + 150 }, (_, i) => String(offset + i + 1));
 
   it("1. cells keep old text through a visibility bump until the new chunk lands", async () => {
     const { container, rerender } = mountTable();
@@ -499,7 +499,7 @@ describe("LogTable through visibility bumps (task 3, design 2026-11-25-flicker)"
     rerender({ fileEpoch: 2 });
     // A new file must never paint old-file rows: the wipe stays here.
     expect(cellLines(container)).toEqual(
-      Array.from({ length: VIEWPORT_ROWS + 50 }, () => ""),
+      Array.from({ length: VIEWPORT_ROWS + 150 }, () => ""),
     );
     await settleAll((index) => index + 51);
     expect(cellLines(container)).toEqual(paintedSlice(50));

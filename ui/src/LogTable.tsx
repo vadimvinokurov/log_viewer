@@ -165,10 +165,12 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
     getScrollElement: () => scrollRef.current,
     estimateSize: () => ROW_HEIGHT_PX,
     // Wide overscan (owner 2026-12-01: visible blank bands while scrubbing
-    // the scrollbar): pre-lay ~900px of rows on each side so the item window
-    // outpaces a fast drag; the rows are fixed-height divs, the extra
-    // layout cost is negligible.
-    overscan: 50,
+    // the scrollbar): pre-lay ~2.7KB px of rows on each side so the item
+    // window outpaces a fast drag. 150 is the sweet spot: the per-frame
+    // diff over the mounted rows stays small, while larger values would
+    // add per-frame cost (and thus layout lag) without more coverage —
+    // a scrollbar jump is a teleport no overscan covers.
+    overscan: 150,
   });
 
   // Viewport width for the effective column widths (design
