@@ -51,6 +51,19 @@ export interface RawIpc {
   transitionFrame(
     request: RawTransitionRequest,
   ): Promise<import("./bindings").TransitionFrameDto>;
+  /** §10.2 FHP presets: the preset directory + the native Save dialog (null
+   *  when the user cancels) + the two side file-IO calls. */
+  fhpPresetsDir(): Promise<string>;
+  saveDialogFile(defaultDir: string): Promise<string | null>;
+  fhpSave(path: string, content: string): Promise<null>;
+  fhpLoad(path: string): Promise<string>;
+  /** §10.2 Load FHP, apply step: the RAW fhp_apply wire call — three DTO
+   *  arrays exactly as the backend command takes them. */
+  fhpApply(
+    filters: import("./bindings").FhpCriterionArgDto[],
+    highlights: import("./bindings").FhpHighlightArgDto_Deserialize[],
+    pins: import("./bindings").FhpCriterionArgDto[],
+  ): Promise<null>;
 }
 
 /** RAW pre-change viewport fact: 1-based file line + viewport-top offset in
@@ -104,6 +117,13 @@ export interface IpcClient {
    *  2026-12-01-transition-frame), normalized (the TransitionFrame type
    *  lives in state.ts beside the other UI shapes). */
   transitionFrame(request: RawTransitionRequest): Promise<import("./state").TransitionFrame>;
+  /** §10.2 FHP preset flows; the parsed file is normalized into the RAW
+   *  apply arrays HERE (single normalization point, like every shape). */
+  fhpPresetsDir(): Promise<string>;
+  saveDialogFile(defaultDir: string): Promise<string | null>;
+  fhpSave(path: string, content: string): Promise<null>;
+  fhpLoad(path: string): Promise<string>;
+  fhpApply(file: import("./fhp").FhpFile): Promise<null>;
 }
 
 /** Wraps load_file's result into the state-shape LoadInfo. */
@@ -288,6 +308,27 @@ function fromTransitionFrame(
   };
 }
 
+/** §10.2 SINGLE normalization point for the FHP apply payload: the pure
+ *  module's FhpFile keys rename once into the RAW fhp_apply DTO arrays
+ *  (camelCase colorIndex/overrideColor → snake_case wire fields). */
+function fromFhpFile(file: import("./fhp").FhpFile): {
+  filters: import("./bindings").FhpCriterionArgDto[];
+  highlights: import("./bindings").FhpHighlightArgDto_Deserialize[];
+  pins: import("./bindings").FhpCriterionArgDto[];
+} {
+  return {
+    filters: file.filters.map((f) => ({ mode: f.mode, pattern: f.pattern, enabled: f.enabled })),
+    highlights: file.highlights.map((h) => ({
+      mode: h.mode,
+      pattern: h.pattern,
+      enabled: h.enabled,
+      color_index: h.colorIndex,
+      override_color: h.overrideColor,
+    })),
+    pins: file.pins.map((p) => ({ mode: p.mode, pattern: p.pattern, enabled: p.enabled })),
+  };
+}
+
 /** Converts the byte offsets of one get_rows chunk's spans (exx.2): each row
  *  is copied with its spans in JS string indexes; a row without spans is
  *  returned unchanged (defensive over older stubs). */
@@ -372,6 +413,23 @@ export const realIpc: RawIpc = {
   async transitionFrame(request) {
     return commands.transitionFrame(request);
   },
+  async fhpPresetsDir() {
+    return commands.fhpPresetsDir();
+  },
+  async saveDialogFile(defaultDir: string) {
+    const { save } = await import("@tauri-apps/plugin-dialog");
+    const path = await save({ defaultPath: defaultDir || undefined });
+    return typeof path === "string" ? path : null;
+  },
+  async fhpSave(path: string, content: string) {
+    return commands.fhpSave(path, content);
+  },
+  async fhpLoad(path: string) {
+    return commands.fhpLoad(path);
+  },
+  async fhpApply(filters, highlights, pins) {
+    return commands.fhpApply(filters, highlights, pins);
+  },
 };
 
 /**
@@ -416,6 +474,14 @@ export function ipc(): IpcClient {
     },
     async transitionFrame(request) {
       return fromTransitionFrame(await source.transitionFrame(request));
+    },
+    fhpPresetsDir: () => source.fhpPresetsDir(),
+    saveDialogFile: (defaultDir: string) => source.saveDialogFile(defaultDir),
+    fhpSave: (path: string, content: string) => source.fhpSave(path, content),
+    fhpLoad: (path: string) => source.fhpLoad(path),
+    async fhpApply(file) {
+      const args = fromFhpFile(file);
+      return source.fhpApply(args.filters, args.highlights, args.pins);
     },
   };
 }

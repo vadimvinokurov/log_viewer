@@ -16,6 +16,10 @@ export interface SidePanelProps {
   onTab(tab: PanelTab): void;
   /** Splitter drag; raw pixel width, the reducer clamps (180-480). */
   onWidth(px: number): void;
+  /** §10.2 FHP preset flows: the same console handlers the text RPC calls
+   *  (one handler behind both paths). */
+  onSaveFhp(): void;
+  onLoadFhp(): void;
   /** Live tab content by tab name; Pinned is live since q1f.1, Highlights
    *  since exx.2. */
   content: Partial<Record<PanelTab, ReactNode>>;
@@ -48,6 +52,8 @@ export function SidePanel({
   panel,
   onTab,
   onWidth,
+  onSaveFhp,
+  onLoadFhp,
   content,
 }: SidePanelProps): ReactElement | null {
   if (!panel.open) {
@@ -92,6 +98,27 @@ export function SidePanel({
           Pending: this tab has no live content yet.
         </div>
       )}
+      <div
+        className="side-foot"
+        data-testid="side-foot"
+      >
+        <button
+          type="button"
+          className="btn side-foot-btn"
+          data-testid="save-fhp"
+          onClick={onSaveFhp}
+        >
+          Save FHP
+        </button>
+        <button
+          type="button"
+          className="btn side-foot-btn"
+          data-testid="load-fhp"
+          onClick={onLoadFhp}
+        >
+          Load FHP
+        </button>
+      </div>
       <div
         className="side-splitter"
         role="separator"

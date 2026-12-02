@@ -361,8 +361,18 @@ describe("mutation pass-through", () => {
   });
 });
 
+/** §10.2 FHP raw no-ops (no FHP flow in this file's cases). */
+const fhpNoops = () => ({
+  fhpPresetsDir: async () => "",
+  saveDialogFile: async () => null,
+  fhpSave: async () => null,
+  fhpLoad: async () => "null",
+  fhpApply: async () => null,
+});
+
 function emptyRaw(): RawIpc {
   return {
+    ...fhpNoops(),
     pickFile: async () => null,
     loadFile: async () => {
       throw new Error("not used in this test");

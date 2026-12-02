@@ -61,6 +61,10 @@ export function installHeadlessConsole(): () => void {
     /** §10 categories (rhl.2): apply the propagateToggle differential and
      *  refetch the snapshot. */
     toggleCategory: (path: string, on: boolean) => console_.toggleCategory(path, on),
+    /** §10.2 FHP presets: the same handlers the sidebar footer buttons
+     *  call; dialogs come through the IPC stub in harness runs. */
+    saveFhp: () => console_.saveFhp(),
+    loadFhp: () => console_.loadFhp(),
     /** All-checkbox toggle over every category. */
     setAllCategories: (on: boolean) => console_.setAllCategories(on),
     /** §10.1 panel: Ctrl+B toggle, tab switch (categories|filters|

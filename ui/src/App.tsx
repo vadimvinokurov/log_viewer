@@ -263,6 +263,12 @@ export default function App() {
             onToggle={togglePanel}
             onTab={(tab) => console_.setPanelTab(tab)}
             onWidth={(px) => console_.setPanelWidth(px)}
+            onSaveFhp={() =>
+              void console_.saveFhp()
+            }
+            onLoadFhp={() =>
+              void console_.loadFhp()
+            }
             content={{
               categories: (
                 <CategoriesTab

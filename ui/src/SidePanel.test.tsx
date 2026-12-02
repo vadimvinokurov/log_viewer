@@ -27,6 +27,8 @@ function baseProps(overrides: Partial<SidePanelProps> = {}): SidePanelProps {
     onToggle: vi.fn(),
     onTab: vi.fn(),
     onWidth: vi.fn(),
+    onSaveFhp: vi.fn(),
+    onLoadFhp: vi.fn(),
     content: { categories: <div data-testid="categories-content" /> },
     ...overrides,
   };
@@ -126,5 +128,34 @@ describe("SidePanel (rhl.2, §10.1)", () => {
     );
     const aside = container.querySelector<HTMLElement>(".side");
     expect(aside?.style.width).toBe("330px");
+  });
+
+  // §10.2 FHP presets: the footer is constant on every tab; the buttons
+  // call the same console handlers the text RPC does (no side handlers).
+  it("renders the FHP footer on every tab and wires the console handlers", () => {
+    for (const tab of ["categories", "filters", "highlights", "pinned"] as const) {
+      const props = baseProps({
+        panel: { ...panel(), tab },
+        content: { [tab]: <div data-testid={`${tab}-content`} /> },
+      });
+      const { container, unmount } = render(createElement(SidePanel, props));
+      const foot = container.querySelector('[data-testid="side-foot"]');
+      expect(foot, `footer on tab ${tab}`).not.toBeNull();
+      expect(foot?.querySelectorAll("button")).toHaveLength(2);
+      expect(
+        Array.from(foot?.querySelectorAll("button") ?? []).map((b) => b.textContent),
+      ).toEqual(["Save FHP", "Load FHP"]);
+      unmount();
+    }
+
+    const props = baseProps();
+    const { container } = render(createElement(SidePanel, props));
+    const [save, load] = Array.from(
+      container.querySelectorAll<HTMLElement>('button[class*="side-foot-btn"], .side-foot button'),
+    );
+    fireEvent.click(save!);
+    expect(props.onSaveFhp).toHaveBeenCalledTimes(1);
+    fireEvent.click(load!);
+    expect(props.onLoadFhp).toHaveBeenCalledTimes(1);
   });
 });

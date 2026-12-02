@@ -14,6 +14,7 @@ import {
 } from "./columnWidths.ts";
 import { buildTree, propagateToggle, toggleAll } from "./categories";
 import { ipc } from "./ipcClient";
+import { parseFhp, serializeFhp } from "./fhp";
 import { commands, type SettingsDto } from "./bindings";
 import { exactPinIdsCovering } from "./pins";
 import { appendHistory, initialCmdlineState, mergeHistory, recallHistory, resolveCommand, type CmdlineState } from "./cmdline";
@@ -861,6 +862,62 @@ export class UiConsole {
   /** §9 rmh wholesale removal (the cmdline epic wires the :rmh command). */
   clearAllHighlights = (): Promise<ConsoleSnapshot> =>
     this.mutateHighlights(() => ipc().clearHighlights());
+
+  // ---- §10.2 FHP presets (Save FHP / Load FHP) ----
+
+  /** One shared handler behind the sidebar button and the text RPC
+   *  (headless-text-rpc rule): serialize the current Filters · Highlights ·
+   *  Pinned state to the FhpFile JSON and write it where the Save dialog
+   *  lands (default folder ~/.logviewer/presets, §10.2). A cancelled dialog
+   *  is a no-op; a disk error surfaces as the console error, the
+   *  in-memory state is never touched by saving. */
+  saveFhp = (): Promise<ConsoleSnapshot> => {
+    return (async () => {
+      try {
+        const dir = await ipc().fhpPresetsDir();
+        const path = await ipc().saveDialogFile(dir);
+        if (path === null) {
+          return this.getSnapshot();
+        }
+        const vis = this.state.visibility;
+        const file = serializeFhp(vis?.filters ?? [], vis?.highlights ?? [], vis?.pins ?? []);
+        await ipc().fhpSave(path, JSON.stringify(file, null, 2));
+        return this.getSnapshot();
+      } catch (e) {
+        this.dispatch({ kind: "load-error", message: String(e) });
+        return this.getSnapshot();
+      }
+    })();
+  };
+
+  /** §10.2 Load FHP: the Load dialog (same default folder) → parse → ONE
+   *  atomic fhp_apply mutation replacing filters, highlights and pins with
+   *  the preset (off filters load off, the palette slot and override travel
+   *  with the rule; the UI parse already dropped the per-row :pn pins). A
+   *  failed read or parse is an error and leaves the state untouched (the
+   *  apply command is only called on a parseable version-1 file). */
+  loadFhp = (): Promise<ConsoleSnapshot> => {
+    return (async () => {
+      try {
+        const dir = await ipc().fhpPresetsDir();
+        const path = await ipc().pickFile(dir);
+        if (path === null) {
+          return this.getSnapshot();
+        }
+        const text = await ipc().fhpLoad(path);
+        const file = parseFhp(text);
+        if (file === null) {
+          this.dispatch({ kind: "load-error", message: "Invalid FHP preset file" });
+          return this.getSnapshot();
+        }
+        await this.mutateVisibility(() => ipc().fhpApply(file));
+      } catch (e) {
+        this.dispatch({ kind: "load-error", message: String(e) });
+        return this.getSnapshot();
+      }
+      return this.getSnapshot();
+    })();
+  };
 
   // ---- §13 command line (bead 7rf.1) ----
 

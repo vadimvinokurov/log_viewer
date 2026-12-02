@@ -23,6 +23,19 @@ const highlightNoops = (): Pick<
   clearHighlights: async () => null,
 });
 
+/** The five §10.2 FHP raw methods, cancelled/empty defaults (no FHP flow in
+ *  the describes that use these stubs). */
+const fhpNoops = (): Pick<
+  RawIpc,
+  "fhpPresetsDir" | "saveDialogFile" | "fhpSave" | "fhpLoad" | "fhpApply"
+> => ({
+  fhpPresetsDir: async () => "",
+  saveDialogFile: async () => null,
+  fhpSave: async () => null,
+  fhpLoad: async () => "null",
+  fhpApply: async () => null,
+});
+
 
 /** RAW stub mirroring the contract shapes with an in-memory visibility model. */
 function visibilityStub(options: { failMutation?: string } = {}): RawIpc {
@@ -55,6 +68,7 @@ function visibilityStub(options: { failMutation?: string } = {}): RawIpc {
   });
   return {
     ...highlightNoops(),
+    ...fhpNoops(),
     transitionFrame: async () => { throw new Error("not used in this test"); },
     pickFile: async () => null,
     loadFile: async () => ({
@@ -98,6 +112,32 @@ function visibilityStub(options: { failMutation?: string } = {}): RawIpc {
     },
     clearFilters: async () => {
       filters.length = 0;
+      return null;
+    },
+    // §10.2 FHP raw methods, stateful apply (the model is replaced
+    // wholesale, exactly like the backend command).
+    fhpPresetsDir: async () => "",
+    saveDialogFile: async () => null,
+    fhpSave: async () => null,
+    fhpLoad: async () => {
+      throw new Error("FHP load failed: no such file");
+    },
+    fhpApply: async (fs, hs, ps) => {
+      filters.length = 0;
+      pins.length = 0;
+      highlights.length = 0;
+      for (const f of fs) {
+        filters.push({ id: 0, mode: f.mode, pattern: f.pattern, enabled: f.enabled });
+      }
+      for (const p of ps) {
+        pins.push({ id: 0, mode: p.mode, pattern: p.pattern, enabled: p.enabled });
+      }
+      for (const h of hs) {
+        highlights.push({
+          id: 0, mode: h.mode, pattern: h.pattern, enabled: h.enabled,
+          color_index: h.color_index, override_color: h.override_color ?? null,
+        });
+      }
       return null;
     },
     addHighlight: async (mode: string, pattern: string) => {
@@ -184,6 +224,7 @@ function sequenceStub(options: { failMutation?: string } = {}): SequenceStub {
   });
   return {
     ...highlightNoops(),
+    ...fhpNoops(),
     transitionFrame: async () => { throw new Error("not used in this test"); },
     pickFile: async () => null,
     loadFile: async () => ({
@@ -541,6 +582,7 @@ function categoryStub() {
     setCategoryBulkCalls(): { disable: string[]; enable: string[] }[];
   } = {
     ...highlightNoops(),
+    ...fhpNoops(),
     pickFile: async () => null,
     loadFile: async () => ({
       format: "plain", line_count: 100, size_bytes: 883,
@@ -642,6 +684,7 @@ describe("transition console flow (spec 2026-12-01-transition-frame)", () => {
     let levelOff = false;
     return {
       ...highlightNoops(),
+    ...fhpNoops(),
       pickFile: async () => null,
       loadFile: async () => {
         throw new Error("not used in this test");
@@ -949,6 +992,7 @@ function searchStub(): SearchStub {
   const calls: { mode: string; pattern: string }[] = [];
   return {
     ...highlightNoops(),
+    ...fhpNoops(),
     pickFile: async () => null,
     loadFile: async () => ({
       format: "plain", line_count: LINE_COUNT, size_bytes: 883, categories: [], levels: [], load_ms: 1,
@@ -1321,6 +1365,7 @@ function deferredSearchStub(): DeferredSearchStub {
   const pending: DeferredSearchStub["pending"] = [];
   return {
     ...highlightNoops(),
+    ...fhpNoops(),
     pickFile: async () => null,
     loadFile: async () => ({
       format: "plain", line_count: LINE_COUNT, size_bytes: 883, categories: [], levels: [], load_ms: 1,
@@ -1517,6 +1562,7 @@ function categoryBurstStub(): BurstStub {
   const searchInvokes: number[] = [];
   return {
     ...highlightNoops(),
+    ...fhpNoops(),
     pickFile: async () => null,
     loadFile: async () => ({
       format: "plain", line_count: 10, size_bytes: 883,
@@ -1658,6 +1704,7 @@ describe("pin selection actions (q1f.1, §12)", () => {
       calls,
       snapshotCalls: () => snapshots,
       ...highlightNoops(),
+      ...fhpNoops(),
       pickFile: async () => null,
       loadFile: async () => ({
         format: "plain", line_count: LINE_COUNT, size_bytes: 883, categories: [], levels: [], load_ms: 1,
@@ -1872,7 +1919,7 @@ describe("highlight console actions (exx.2, §9)", () => {
       throw new Error("no such mode");
     };
     const snap = await console_.addHighlight("no-such-mode", "y");
-    expect(snap.error).toContain("no such mode");
+    expect(snap.error ?? "").toContain("no such mode");
     expect(snap.visibility).toEqual(before.visibility);
   });
 
@@ -1948,6 +1995,7 @@ function loadStub(options: {
     categories_enabled: [...fullWhitelist],
   });
   return {
+    ...fhpNoops(),
     pickFile: async () => null,
     loadFile: async () => ({
       format: "plain", line_count: 42, size_bytes: 883,
@@ -2088,6 +2136,7 @@ describe("console command line (bead 7rf.1, §13/§13.1)", () => {
     const history: string[] = [];
     let getCalls = 0;
     return {
+      ...fhpNoops(),
       addFilterCalls: () => added.filters,
       addPinCalls: () => added.pins,
       addHighlightCalls: () => added.highlights,
@@ -2238,7 +2287,7 @@ describe("console command line (bead 7rf.1, §13/§13.1)", () => {
     const stub = target.__ipcStub as RawIpc;
     stub.addFilter = async () => { throw new Error("no such mode"); };
     const snap = await console_.executeCommand(":fr [bad");
-    expect(snap.error).toContain("no such mode");
+    expect(snap.error ?? "").toContain("no such mode");
   });
 
   it("an empty submission is a no-op: no error, no wire call, nothing stored", async () => {
@@ -2324,6 +2373,7 @@ describe("persistent command history (bead 7rf.2, §13.2)", () => {
     const history: string[] = [];
     let getCalls = 0;
     return {
+      ...fhpNoops(),
       pickFile: async () => null,
       loadFile: async () => ({
         format: "plain", line_count: 12, size_bytes: 883, categories: [], levels: [], load_ms: 1,
@@ -2478,6 +2528,7 @@ describe("console command line live-round (bead 7rf.1, §13.1 branches + error l
     const filters: { mode: string; pattern: string }[] = [];
     const added: { mode: string; pattern: string }[] = [];
     return {
+      ...fhpNoops(),
       addFilterCalls: () => added,
       pickFile: async () => null,
       loadFile: async () => ({
@@ -2589,6 +2640,7 @@ describe("last open dir persistence (bead vk9.2, §2/§15)", () => {
     const stored = { lastOpenDir: "/tmp/logs" };
     const setCalls: string[] = [];
     return {
+      ...fhpNoops(),
       pickFile: async () => null,
       loadFile: async () => {
         if (options.failLoad) throw new Error("load failed");
@@ -2911,6 +2963,7 @@ describe("column-widths persistence (design 2026-11-25-column-resize)", () => {
   ): ColumnWidthsStub {
     const calls: (number[] | null)[] = [];
     return {
+      ...fhpNoops(),
       pickFile: async () => null,
       loadFile: async () => ({
         format: "plain", line_count: 12, size_bytes: 883, categories: [], levels: [], load_ms: 1,
@@ -3052,5 +3105,136 @@ describe("column-widths persistence (design 2026-11-25-column-resize)", () => {
     console_.resetColumnWidth("nope");
     await new Promise((r) => setTimeout(r, 20));
     expect(stub.columnWidthsCalls()).toEqual([]);
+  });
+});
+
+// ------------------------------------------------- FHP presets (§10.2)
+
+/** A visibility stub with the §10.2 FHP flow captured: the fake Save dialog
+ *  returns `savePath` (null = cancel), `loadContent` is what fhpLoad
+ *  returns (null = a failed read), `saved`/`applied` capture the wire
+ *  calls. The visibility model behind visibilityStub is mutated by its own
+ *  fhpApply, so snapshot assertions read the replaced lists. */
+function fhpStub(loadContent: string | null): {
+  stub: RawIpc;
+  saved: { path: string; content: string }[];
+  applied: { filters: unknown[]; highlights: unknown[]; pins: unknown[] }[];
+  setSavePath: (path: string | null) => void;
+} {
+  const inner = visibilityStub();
+  const saved: { path: string; content: string }[] = [];
+  const applied: { filters: unknown[]; highlights: unknown[]; pins: unknown[] }[] = [];
+  let savePath: string | null = "/home/u/.logviewer/presets/d.fhp.json";
+  const stub: RawIpc = {
+    ...inner,
+    // §10.2 Load uses the pickFile open dialog; the stub always picks (the
+    // cancelled-dialog path is save-side covered below).
+    pickFile: async () => "/home/u/.logviewer/presets/l.fhp.json",
+    fhpPresetsDir: async () => "/home/u/.logviewer/presets",
+    saveDialogFile: async () => savePath,
+    fhpSave: async (path, content) => {
+      saved.push({ path, content });
+      return inner.fhpSave(path, content);
+    },
+    fhpLoad: async (path: string) => {
+      void path;
+      if (loadContent === null) {
+        throw new Error("FHP load failed: no such file");
+      }
+      return loadContent;
+    },
+    fhpApply: async (filters, highlights, pins) => {
+      applied.push({ filters: [...filters], highlights: [...highlights], pins: [...pins] });
+      return inner.fhpApply(filters, highlights, pins);
+    },
+  };
+  return { stub, saved, applied, setSavePath: (p) => { savePath = p; } };
+}
+
+describe("FHP presets (§10.2)", () => {
+  it("saveFhp writes the serialized lists; a cancelled dialog writes nothing", async () => {
+    const { stub, saved, setSavePath } = fhpStub(null);
+    const { console_ } = await freshConsole(stub);
+    await console_.load("/tmp/log.txt");
+    await console_.addFilter("plain", "timeout");
+    await console_.toggleFilter(0, false);
+    await console_.addPin("simple", "a Or b");
+    await console_.addPin("lineno", "5");
+
+    const snap = await console_.saveFhp();
+    expect(snap.error).toBeNull();
+    expect(saved).toHaveLength(1);
+    expect(saved[0]!.path).toBe("/home/u/.logviewer/presets/d.fhp.json");
+    const written = JSON.parse(saved[0]!.content) as {
+      version: number;
+      filters: { mode: string; pattern: string; enabled: boolean }[];
+      pins: { mode: string; pattern: string; enabled: boolean }[];
+    };
+    expect(written.version).toBe(1);
+    // the off filter keeps its off state (§10.2)
+    expect(written.filters).toEqual([{ mode: "plain", pattern: "timeout", enabled: false }]);
+    // lineno pins are per-file (§10.2) and are NOT written
+    expect(written.pins).toEqual([{ mode: "simple", pattern: "a Or b", enabled: true }]);
+
+    setSavePath(null);
+    await console_.saveFhp();
+    expect(saved).toHaveLength(1);
+  });
+
+  it("loadFhp applies the parsed preset with saved states", async () => {
+    const preset = JSON.stringify({
+      version: 1,
+      filters: [
+        { mode: "plain", pattern: "timeout", enabled: false },
+        { mode: "regex", pattern: "retry", enabled: true },
+      ],
+      highlights: [
+        { mode: "plain", pattern: "disk", enabled: true, colorIndex: 2, overrideColor: null },
+      ],
+      pins: [{ mode: "simple", pattern: "q1 OR q2", enabled: true }],
+    });
+    const { stub, applied } = fhpStub(preset);
+    const { console_ } = await freshConsole(stub);
+    await console_.load("/tmp/log.txt");
+    await console_.addFilter("plain", "old");
+
+    const snap = await console_.loadFhp();
+    expect(snap.error).toBeNull();    expect(applied).toHaveLength(1);
+    // the DTO arrays are the RAW shapes: camelCase colorIndex renamed once
+    expect(applied[0]!.filters).toEqual([
+      { mode: "plain", pattern: "timeout", enabled: false },
+      { mode: "regex", pattern: "retry", enabled: true },
+    ]);
+    expect(applied[0]!.highlights).toEqual([
+      { mode: "plain", pattern: "disk", enabled: true, color_index: 2, override_color: null },
+    ]);
+    expect(applied[0]!.pins).toEqual([{ mode: "simple", pattern: "q1 OR q2", enabled: true }]);
+    // the visibility snapshot below reflects the replaced model
+    expect(snap.visibility?.filters.map((f) => (f.pattern === "timeout" ? f.enabled : undefined))).toEqual([false, undefined]);
+    expect(snap.visibility?.pins.map((p) => p.pattern)).toEqual(["q1 OR q2"]);
+  });
+
+  it("loadFhp on a bad file surfaces the error and keeps the current state", async () => {
+    const { stub, applied } = fhpStub("{\"version\":99}");
+    const { console_ } = await freshConsole(stub);
+    await console_.load("/tmp/log.txt");
+    await console_.addFilter("plain", "keep");
+
+    const snap = await console_.loadFhp();
+    expect(snap.error ?? "").toContain("Invalid FHP preset");
+    expect(applied).toHaveLength(0);
+    expect(snap.visibility?.filters.map((f) => f.pattern)).toEqual(["keep"]);
+  });
+
+  it("loadFhp on a failed read surfaces the error and keeps the current state", async () => {
+    const { stub, applied } = fhpStub(null);
+    const { console_ } = await freshConsole(stub);
+    await console_.load("/tmp/log.txt");
+    await console_.addFilter("plain", "keep");
+
+    const snap = await console_.loadFhp();
+    expect(snap.error ?? "").toContain("FHP load failed");
+    expect(applied).toHaveLength(0);
+    expect(snap.visibility?.filters.map((f) => f.pattern)).toEqual(["keep"]);
   });
 });

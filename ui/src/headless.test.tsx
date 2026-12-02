@@ -92,9 +92,18 @@ function scenarioStub(): Scenario {
   let mutated = false;
   let frameRequested = false;
   let probes = 0;
+  // §10.2 FHP raw no-ops: no FHP flow in this describe.
+  const fhpNoops = () => ({
+    fhpPresetsDir: async () => "",
+    saveDialogFile: async () => null,
+    fhpSave: async () => null,
+    fhpLoad: async () => "null",
+    fhpApply: async () => null,
+  });
   return {
     probesSinceMutate: () => probes,
     stub: {
+      ...fhpNoops(),
       pickFile: async () => null,
       loadFile: async () => ({
         format: "plain",
@@ -178,6 +187,9 @@ type Headless = {
   };
   load: (path: string) => Promise<unknown>;
   select: (index: number, kind: "click" | "toggle" | "range") => unknown;
+  /** §10.2 FHP presets — exposed side the §10.2 describe drives. */
+  saveFhp: () => Promise<unknown>;
+  loadFhp: () => Promise<unknown>;
   toggleCategory: (path: string, on: boolean) => Promise<unknown>;
   scrollToRow: (lineNo: number) => unknown;
   wheel: (deltaY?: unknown, ts?: unknown) => void;
@@ -367,5 +379,150 @@ describe("headless transition scenario (spec 2026-12-01-transition-frame)", () =
     // (10,728 = 600*18 + 18 − 90) and beyond-EOF rows stay paintable there.
     headless.wheel(1_000_000);
     expect(headless.viewport()?.scrollTop).toBe(SEQ_A.length * 18 + 18 - 90);
+  });
+});
+
+// ---- §10.2 FHP presets: the text RPC drives the real console ----
+
+describe("headless FHP preset flow (§10.2)", () => {
+  /** RAW stub with a real-shaped in-memory visibility model, real-shaped
+   *  save/load dialogs and an apply that mutates the model wholesale (the
+   *  backend command's semantics). */
+  function fhpScenario() {
+    const saved: { path: string; content: string }[] = [];
+    const applied: { filters: unknown[]; highlights: unknown[]; pins: unknown[] }[] = [];
+    type RawCriterion = { mode: string; pattern: string; enabled: boolean };
+    type RawHighlight = RawCriterion & { color_index: number; override_color: string | null };
+    const filters: (RawCriterion & { id: number })[] = [];
+    const pins: (RawCriterion & { id: number })[] = [];
+    const highlights: (RawHighlight & { id: number })[] = [];
+    const snapshot = (): VisibilitySnapshotDto => ({
+      visible_count: 4,
+      levels: ["critical", "error", "warning", "msg", "debug", "trace"].map((level, i) => ({
+        level, enabled: true, count: 6 - i,
+      })),
+      filters: filters.map((f, id) => ({ ...f, id })),
+      pins: pins.map((p, id) => ({ ...p, id })),
+      highlights: highlights.map((h, id) => ({ ...h, id })),
+      categories_enabled: [],
+    });
+    return {
+      saved,
+      applied,
+      stub: {
+        pickFile: async () => "/home/u/.logviewer/presets/l.fhp.json",
+        saveDialogFile: async () => "/home/u/.logviewer/presets/d.fhp.json",
+        loadFile: async () => ({
+          format: "plain", line_count: 4, size_bytes: 64, categories: [], levels: [], load_ms: 0,
+        }),
+        getRows: async () => [],
+        addFilter: async (mode: string, pattern: string) => {
+          filters.push({ id: 0, mode, pattern, enabled: true });
+          return null;
+        },
+        setFilterEnabled: async (id: number, on: boolean) => {
+          filters[id]!.enabled = on;
+          return null;
+        },
+        removeFilter: async (id: number) => {
+          filters.splice(id, 1);
+          return null;
+        },
+        addPin: async (mode: string, pattern: string) => {
+          pins.push({ id: 0, mode, pattern, enabled: true });
+          return null;
+        },
+        setPinEnabled: async () => null,
+        removePin: async () => null,
+        clearPins: async () => {
+          pins.length = 0;
+          return null;
+        },
+        clearFilters: async () => {
+          filters.length = 0;
+          return null;
+        },
+        setLevelEnabled: async () => null,
+        setCategoryEnabled: async () => null,
+        setCategoriesBulk: async () => null,
+        searchVisible: async () => ({ total: 0, positions: [] }),
+        visibilitySnapshot: snapshot,
+        transitionFrame: async () => {
+          throw new Error("no transitions in this scenario");
+        },
+        fhpPresetsDir: async () => "/home/u/.logviewer/presets",
+        fhpSave: async (path: string, content: string) => {
+          saved.push({ path, content });
+          return null;
+        },
+        fhpLoad: async () =>
+          JSON.stringify({
+            version: 1,
+            filters: [{ mode: "plain", pattern: "from-preset", enabled: false }],
+            highlights: [
+              { mode: "plain", pattern: "h", enabled: true, colorIndex: 4, overrideColor: null },
+            ],
+            pins: [{ mode: "simple", pattern: "pin1", enabled: true }],
+          }),
+        fhpApply: async (fs: RawCriterion[], hs: RawHighlight[], ps: RawCriterion[]) => {
+          applied.push({ filters: [...fs], highlights: [...hs], pins: [...ps] });
+          filters.length = 0;
+          pins.length = 0;
+          highlights.length = 0;
+          for (const f of fs) filters.push({ ...f, id: 0 });
+          for (const p of ps) pins.push({ ...p, id: 0 });
+          for (const h of hs) {
+            highlights.push({ ...h, id: 0, override_color: h.override_color ?? null });
+          }
+          return null;
+        },
+      } satisfies Partial<RawIpc> & Record<string, unknown> as unknown as RawIpc,
+    };
+  }
+
+  it("saveFhp serializes the lists; loadFhp replaces the state (snapshot ground)", async () => {
+    const { stub, saved, applied } = fhpScenario();
+    (window as unknown as Record<string, unknown>).__ipcStub = stub;
+    vi.resetModules();
+    const { installHeadlessConsole } = await import("./headless");
+    installHeadlessConsole();
+    const headless = (window as unknown as Record<string, unknown>).__headless as Headless;
+
+    await headless.load("/tmp/log.txt");
+    await headless.addFilter("plain", "old");
+    await headless.addPin("lineno", "5"); // per-file pin: must NOT be saved
+
+    await headless.saveFhp();
+    expect(saved).toHaveLength(1);
+    expect(saved[0]!.path).toBe("/home/u/.logviewer/presets/d.fhp.json");
+    const written = JSON.parse(saved[0]!.content) as {
+      version: number;
+      filters: { mode: string; pattern: string; enabled: boolean }[];
+      pins: { mode: string }[];
+    };
+    expect(written.version).toBe(1);
+    expect(written.filters).toEqual([{ mode: "plain", pattern: "old", enabled: true }]);
+    expect(written.pins).toEqual([]);
+
+    // The snapshot AFTER the load is the acceptance ground: the replaced
+    // lists flow through the real console's visibility refetch.
+    await headless.loadFhp();
+    expect(applied).toHaveLength(1);
+    expect(applied[0]!.filters).toEqual([
+      { mode: "plain", pattern: "from-preset", enabled: false },
+    ]);
+    expect(applied[0]!.highlights).toEqual([
+      { mode: "plain", pattern: "h", enabled: true, color_index: 4, override_color: null },
+    ]);
+    const snap = headless.state() as unknown as {
+      visibility: {
+        filters: { pattern: string }[];
+        pins: { pattern: string }[];
+        highlights: { colorIndex: number }[];
+      };
+    };
+    expect(snap.visibility.filters.map((f) => f.pattern)).toEqual(["from-preset"]);
+    expect(snap.visibility.pins.map((p) => p.pattern)).toEqual(["pin1"]);
+    expect(snap.visibility.highlights.map((h) => h.colorIndex)).toEqual([4]);
   });
 });
