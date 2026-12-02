@@ -18,7 +18,7 @@ const PINS: PinItem[] = [
   { id: 3, mode: "lineno", pattern: "9", enabled: false }, // disabled: inert
 ];
 
-const row = (line: number, raw: string): SelectedRow => ({ line, raw });
+const row = (line: number, message: string): SelectedRow => ({ line, message });
 
 describe("pinCommand (§12 command text in the Pinned tab)", () => {
   it("maps the four pin modes to the :p/:pr/:ps/:pn prefixes", () => {
@@ -60,6 +60,15 @@ describe("pinMenuState (§4 presence interpretation)", () => {
   it("nothing pinned -> Unpin dims, Pin stays (disabled pin is inert)", () => {
     const state = pinMenuState(PINS, [row(9, "a"), row(11, "b")]);
     expect(state).toEqual({ canPin: true, canUnpin: false, exactPinIds: [] });
+  });
+
+  it("a plain pin seen only in the raw prefix (timestamp) does not cover the message-only mirror", () => {
+    // §12 scoping: the pin mirror evaluates the message field only, so a
+    // pattern that lives in the timestamp bytes the UI no longer passes
+    // covers nothing.
+    expect(pinMenuState([{ id: 0, mode: "plain", pattern: "10:32", enabled: true }], [
+      row(4, "worker started"),
+    ])).toEqual({ canPin: true, canUnpin: false, exactPinIds: [] });
   });
 
   it("documented limitation: a simple-mode pin never makes a row pinned for the menu", () => {

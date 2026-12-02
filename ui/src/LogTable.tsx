@@ -676,7 +676,7 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
       const selectedRows = indexes
         .map((i) => merged.get(i))
         .filter((row): row is RowDto => row !== undefined)
-        .map((row) => ({ line: row.line_no, raw: row.raw }));
+        .map((row) => ({ line: row.line_no, message: row.message }));
       setMenuPin({
         ...pinMenuState(pins, selectedRows),
         lines: selectedRows.map((r) => r.line),

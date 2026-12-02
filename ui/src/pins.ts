@@ -23,10 +23,10 @@ export function pinCommand(item: PinItem): string {
 }
 
 /** A selected row as the menu evaluation sees it: its 1-based line number
- *  and cached raw text (broad pins match the raw line, §12). */
+ *  and the parsed message field (pins match the message only, §12). */
 export interface SelectedRow {
   line: number;
-  raw: string;
+  message: string;
 }
 
 /** Menu availability result, §4 interpretation): Pin is
@@ -47,7 +47,7 @@ function active(pins: readonly PinItem[]): PinItem[] {
 
 /** Whether one active pin covers one selected row.
  *  - lineno (exact-row): the pattern parses to the row's line number.
- *  - plain / regex (broad): the pattern matches the row's cached raw text;
+ *  - plain / regex (broad): the pattern matches the row's message field;
  *    an invalid regex covers nothing (backend contract for patterns).
  *  - simple: NOT evaluated UI-side (the simple engine is Rust-side) - it
  *    neither pins a row for the menu nor enables Unpin (documented
@@ -57,11 +57,11 @@ function pinCoversRow(pin: PinItem, selected: SelectedRow): boolean {
     return /^\d+$/.test(pin.pattern.trim()) && Number(pin.pattern.trim()) === selected.line;
   }
   if (pin.mode === "plain") {
-    return selected.raw.includes(pin.pattern);
+    return selected.message.includes(pin.pattern);
   }
   if (pin.mode === "regex") {
     try {
-      return new RegExp(pin.pattern).test(selected.raw);
+      return new RegExp(pin.pattern).test(selected.message);
     } catch {
       return false;
     }
