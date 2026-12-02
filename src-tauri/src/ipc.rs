@@ -10,6 +10,7 @@
 use serde::{Deserialize, Serialize};
 
 use logviewer_core::format::Format;
+use logviewer_core::fhp;
 use logviewer_core::settings::Store;
 use logviewer_core::highlights::{HighlightEngine, Rule};
 use logviewer_core::matching::Matcher;
@@ -915,6 +916,53 @@ pub async fn set_last_open_dir(
   guard.set_settings(next).map_err(|_| "settings write failed".to_owned())
 }
 
+// ---- FHP presets (FUNCTIONAL_SPEC §10.2) ----
+
+/// The Save/Load FHP dialogs' default folder (§10.2): `~/.logviewer/presets/`,
+/// created lazily (the dialog must be able to navigate into it). Pure inner
+/// so the test module can cover it (tauri::State cannot be built).
+pub fn fhp_presets_dir_inner(store: &Store) -> String {
+  fhp::presets_dir(store.dir()).to_string_lossy().into_owned()
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn fhp_presets_dir(
+  state: tauri::State<'_, SettingsState>,
+) -> Result<String, String> {
+  let guard = state.lock().map_err(|_| lock_err())?;
+  Ok(fhp_presets_dir_inner(&guard))
+}
+
+/// Write one FHP preset file; the content is the exact JSON text the UI's
+/// pure serializer produced (§10.2 keeps the JSON shape at the UI boundary).
+/// The write is atomic: a failed save never destroys the previous preset.
+/// Pure inner so the test module can cover it.
+pub fn fhp_save_inner(path: &str, content: &str) -> Result<(), String> {
+  fhp::save_preset(std::path::Path::new(path), content)
+    .map_err(|e| format!("FHP save failed: {e}"))
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn fhp_save(path: String, content: String) -> Result<(), String> {
+  fhp_save_inner(&path, &content)
+}
+
+/// Read back one FHP preset file as text; shape validation stays at the UI
+/// boundary (§10.2: on a bad file the current state must stay untouched).
+/// Pure inner so the test module can cover it.
+pub fn fhp_load_inner(path: &str) -> Result<String, String> {
+  fhp::load_preset(std::path::Path::new(path))
+    .map_err(|e| format!("FHP load failed: {e}"))
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn fhp_load(path: String) -> Result<String, String> {
+  fhp_load_inner(&path)
+}
+
 /// Validation of the `set_column_widths` payload (design
 /// 2026-11-25-column-resize): exactly four entries (line, time, category,
 /// message) in `1..=1_000_000`, or `None` to reset to unset. The UI clamps
@@ -1457,6 +1505,32 @@ pub async fn clear_highlights(hl: tauri::State<'_, HighlightState>) -> Result<()
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  fn temp_dir(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+      "lv_ipc_{}_{name}",
+      std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+  }
+
+  #[test]
+  fn fhp_commands_roundtrip_and_default_dir() {
+    let base = temp_dir("fhp");
+    let store = Store::open(&base);
+    // §10.2: <base>/presets, created lazily.
+    let dir = fhp_presets_dir_inner(&store);
+    assert!(dir.ends_with("presets"));
+    assert!(std::path::Path::new(&dir).is_dir());
+
+    let path = std::path::Path::new(&dir).join("saved.fhp.json");
+    assert!(fhp_save_inner(path.to_str().unwrap(), "{\"version\":1}").is_ok());
+    assert_eq!(fhp_load_inner(path.to_str().unwrap()).unwrap(), "{\"version\":1}");
+    // A missing file is a clean error text, not a panic.
+    assert!(fhp_load_inner("/nonexistent/lv-fhp/x").unwrap_err().contains("FHP load failed"));
+    std::fs::remove_dir_all(&base).ok();
+  }
 
   fn temp_file(name: &str, data: &[u8]) -> std::path::PathBuf {
     let path = std::env::temp_dir().join(format!("lv_ipc_{name}"));

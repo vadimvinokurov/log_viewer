@@ -76,6 +76,9 @@ export const commands = {
 	 *  as-is; an empty string clears it back to the default.
 	 */
 	setLastOpenDir: (dir: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_last_open_dir", { dir }, options),
+	fhpPresetsDir: (options?: InvokeOptions) => __TAURI_INVOKE<string>("fhp_presets_dir", undefined, options),
+	fhpSave: (path: string, content: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("fhp_save", { path, content }, options),
+	fhpLoad: (path: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("fhp_load", { path }, options),
 	/**
 	 *  Persist the resizable table column widths (design
 	 *  2026-11-25-column-resize); validation lives in

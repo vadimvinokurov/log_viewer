@@ -5,6 +5,7 @@
 //! no threads, no IPC dependencies (see docs/STACK.md).
 
 pub mod categories;
+pub mod fhp;
 pub mod format;
 pub mod highlights;
 pub mod matching;

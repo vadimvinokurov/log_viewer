@@ -93,6 +93,12 @@ pub struct Store {
 }
 
 impl Store {
+  /// The base directory this store owns (`$HOME/.logviewer` in the shipped
+  /// app). Exposed for features that keep their own data subdirectory
+  /// (§10.2 FHP presets).
+  pub fn dir(&self) -> &Path {
+    &self.dir
+  }
   /// Load-or-create both files in `dir`. Missing directory and missing files
   /// are created with defaults; an unreadable or corrupt file degrades to
   /// defaults for this run (and is only rewritten by the next save). This
