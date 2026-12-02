@@ -153,3 +153,41 @@ lookup, and the walk keeps its lossy+matcher work.
    matcher and the lossy conversion per row. Expected rough factor: ~5–20x
    for toggles (222 ms → tens of ms class); filter pattern edits and new
    filters still need one real pass, so this does not replace win 1.
+## Message-scope matching (bead log_viewer2-sjb, 2026-12-02)
+
+Search, filters and pins (and highlights, already message-scoped) match the
+parsed §3 message field only, not the raw line. Baseline
+`message-scope-before` = the raw-line code (criterion baselines,
+`--save-baseline message-scope-before` / `--baseline message-scope-before`);
+"after" = the message-scoped code. Same machine as above. Patterns are the
+bench constants (`PLAIN_PAT` "0", `[0-9]+`, `"0"`); match counts changed
+because the match scope shrank (facts: small plain 37,989→8,463 hits,
+big plain 1,203,250→1,011,302).
+
+| group | fixture | before | after | Δ (criterion) |
+|---|---|---|---|---|
+| visibility recompute_all_categories | small | 141.60 µs | 141.30 µs | −0.7% (n.s.) |
+| visibility recompute_all_categories_one_plain_filter | small | 141.80 µs | 129.25 µs | −8.8% |
+| visibility recompute_all_categories_one_pin | small | 141.67 µs | 142.30 µs | +0.6% (n.s.) |
+| visibility recompute_all_categories_one_plain_filter | big | 5.203 ms | 3.192 ms | median −44%, CI [−70%, +1.6%] (n.s. — high page-fault variance) |
+| visibility recompute_all_categories_one_pin | big | 5.211 ms | 3.231 ms | median −44% (n.s., same variance) |
+| search plain | small | 4.219 ms | 4.639 ms | +10.3% |
+| search regex | small | 2.308 ms | 3.690 ms | +59.5% |
+| search simple | small | 2.975 ms | 4.104 ms | +37.9% |
+| search plain | big | 134.19 ms | 129.36 ms | −3.6% |
+| search regex | big | 74.90 ms | 94.15 ms | +25.7% |
+| search simple | big | 97.06 ms | 105.70 ms | +8.9% |
+| highlight (all 3 modes) | both | — | — | unchanged code; deltas ±3.9% = run-to-run noise band |
+
+Reading:
+
+- Visibility (filters/pins) paid no measurable cost and likely got faster:
+  the walk already parsed every judged line for the category/level fields,
+  and the matcher now scans the message (a subset of the line) instead of
+  the whole text; the bitset pass traded its lossy-raw match for a
+  parse + lossy-message match, a wash to a small win.
+- Search pays the newly added per-row parse (it never parsed before) on top
+  of a matcher that now scans a shorter text: regex/simple on the small
+  fixture pay the most in relative terms; on the big file plain got faster,
+  regex +26%, simple +9%. Absolute worst case: big regex 74.9→94.1 ms per
+  full-file pass over the visible set (~+19 ms over 1.29M visible lines).
