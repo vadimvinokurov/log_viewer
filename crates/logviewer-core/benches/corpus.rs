@@ -178,14 +178,14 @@ fn bench_visibility(c: &mut Criterion, label: &str, model: &FileModel) {
 
 /// One full pass over a visibility cached list, exactly as the shell's
 /// `search_visible_inner` walks it (lossy line text + matcher per row; the
-/// text is served off the model's mmap, cx4.1).
+/// line number is the 0-based position + 1 — no row parse at all, stage 2).
 fn search_pass(model: &FileModel, lines: &[u32], matcher: &Matcher) -> usize {
   let mut hits = 0usize;
   for &line in lines {
     let index = line as usize - 1; // 1-based line -> 0-based row (contract)
-    let row = model.row(index).expect("cached line exists");
+    let line_no = u32::try_from(index + 1).expect("line numbers under u32::MAX");
     let text = model.line_text(index);
-    if matcher.matches(&text, row.line_no) {
+    if matcher.matches(&text, line_no) {
       hits += 1;
     }
   }
@@ -217,7 +217,7 @@ fn bench_search(c: &mut Criterion, label: &str, model: &FileModel) {
 fn bench_highlights(c: &mut Criterion, label: &str, model: &FileModel) {
   let n = model.line_count() as usize;
   let offset = n.saturating_sub(HIGHLIGHT_WINDOW) / 2;
-  let window = model.rows_slice(offset, HIGHLIGHT_WINDOW.min(n)).to_vec();
+  let window = model.rows_window(offset, HIGHLIGHT_WINDOW.min(n));
   let mut g = c.benchmark_group(format!("highlight_{label}"));
   g.throughput(Throughput::Elements(window.len() as u64));
   for (name, rule) in [
@@ -238,10 +238,27 @@ fn bench_highlights(c: &mut Criterion, label: &str, model: &FileModel) {
   g.finish();
 }
 
+/// Contiguous 1-based line runs parsed through `rows_window` — the ipc
+/// `rows_between` fetch shape with lazy windows (stage 2).
+fn rows_for_lines(model: &FileModel, window: &[u32]) -> Vec<logviewer_core::parser::Row> {
+  let mut rows = Vec::with_capacity(window.len());
+  let mut i = 0;
+  while i < window.len() {
+    let start = window[i] as usize - 1;
+    let mut len = 1;
+    while i + len < window.len() && window[i + len] == window[i] + len as u32 {
+      len += 1;
+    }
+    rows.extend(model.rows_window(start, len));
+    i += len;
+  }
+  rows
+}
+
 fn bench_get_rows(c: &mut Criterion, label: &str, model: &FileModel) {
   // The shell serves get_rows from its cached visible list; replicate the
-  // slice path: visible_lines once (setup), then a window at 50%, then the
-  // row lookup + field clones the DTO conversion performs.
+  // lazy window path: visible_lines once (setup), then a window at 50%, then
+  // the run fetch + field clones the DTO conversion performs.
   let vis = all_categories(model);
   let lines = vis.visible_lines(model);
   let n = lines.len();
@@ -255,11 +272,11 @@ fn bench_get_rows(c: &mut Criterion, label: &str, model: &FileModel) {
   g.throughput(Throughput::Elements(window.len() as u64));
   g.bench_function("window_1000_mid", |b| {
     b.iter(|| {
-      let rows: Vec<(&str, &str, String)> = window
+      let rows: Vec<(String, String, String)> = rows_for_lines(model, &window)
         .iter()
-        .map(|&line| {
-          let row = model.row(line as usize - 1).expect("cached line exists");
-          // Display texts come from the intern tables (cx4.1).
+        .map(|row| {
+          // Display texts come from the intern tables (cx4.1, now by id
+          // lookup into the model's shared pools).
           (model.time_text(row.time_id), model.category_text(row.category_id), row.message.clone())
         })
         .collect();

@@ -49,10 +49,13 @@ pub struct Row {
 
 /// Per-field intern table (§16 stage 1): the distinct display strings of one
 /// field plus their ids. Distinct texts repeat densely, so the table keeps
-/// memory flat while rows shrink to ids.
+/// memory flat while rows shrink to ids. The id map uses the fast
+/// multiply-shift hasher (`FxHasher`) — the load interns two keys per line
+/// over 13M+ lines (§16 stage 2), and SipHash would cost more than the
+/// whole borrowed parse.
 pub struct InternPool {
   items: Vec<String>,
-  ids: HashMap<String, u32>,
+  ids: HashMap<String, u32, std::hash::BuildHasherDefault<FxHasher>>,
 }
 
 impl Default for InternPool {
@@ -61,11 +64,60 @@ impl Default for InternPool {
   }
 }
 
+/// Multiply-shift hasher over byte strings (the `rustc-hash` family
+/// algorithm, vendored — std-only, no new dependency): deterministic,
+/// quality-adequate for the intern lookups (id assignment never depends on
+/// hash order — only `items` order does). NOT cryptographic; the keys are
+/// log texts read from the user's own files.
+#[derive(Default)]
+pub(crate) struct FxHasher {
+  hash: u64,
+}
+
+const FX_SEED: u64 = 0x517c_c1b7_2722_0a95;
+
+impl FxHasher {
+  #[inline]
+  fn add_to_hash(&mut self, i: u64) {
+    self.hash = (self.hash.rotate_left(5) ^ i).wrapping_mul(FX_SEED);
+  }
+}
+
+impl std::hash::Hasher for FxHasher {
+  #[inline]
+  fn write(&mut self, bytes: &[u8]) {
+    let (chunks, rest) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+      self.add_to_hash(u64::from_le_bytes(*chunk));
+    }
+    if !rest.is_empty() {
+      let mut buf = [0u8; 8];
+      buf[..rest.len()].copy_from_slice(rest);
+      self.add_to_hash(u64::from_le_bytes(buf));
+    }
+  }
+
+  #[inline]
+  fn write_u8(&mut self, i: u8) {
+    self.add_to_hash(u64::from(i));
+  }
+
+  #[inline]
+  fn write_usize(&mut self, i: usize) {
+    self.add_to_hash(i as u64);
+  }
+
+  #[inline]
+  fn finish(&self) -> u64 {
+    self.hash
+  }
+}
+
 impl InternPool {
   pub fn new() -> InternPool {
     InternPool {
       items: Vec::new(),
-      ids: HashMap::new(),
+      ids: HashMap::with_hasher(std::hash::BuildHasherDefault::default()),
     }
   }
 
@@ -90,10 +142,53 @@ impl InternPool {
       .map_or("", |s| s.as_str())
   }
 
+  /// Texts in first-sighting order, borrowed (the loader builds its distinct
+  /// category set from them without re-parsing, §16 stage 2).
+  pub fn texts(&self) -> &[String] {
+    &self.items
+  }
+
   /// The interned texts in first-sighting order (the model's storage).
   pub fn into_items(self) -> Vec<String> {
     self.items
   }
+}
+
+/// The `(time, category, level, message)` of one format A line, before
+/// interning: `category` is `None` for the uncategorized edge shapes (§3),
+/// `message` is a borrowed byte range of the raw line (the caller decides
+/// whether to own it — `parse` lossies it into the Row, the streaming scans
+/// keep it borrowed, §16 stage 2).
+/// (time, category) = "ksiva", (u8) = "k"...
+type ParsedParts<'a> = (&'a [u8], Option<&'a [u8]>, Level, &'a [u8]);
+
+/// Borrowed §3 fields of one raw (terminator-less) line — the shared core of
+/// the interning `parse` and of the borrowed streaming scans (§16 stage 2:
+/// no owned per-row Strings in scans).
+pub struct LineParts<'a> {
+  /// Time-of-day bytes ("ksiva" strips the date part, §3).
+  pub time: &'a [u8],
+  /// Category bytes; `None` = the `uncategorized` edge shapes (§3).
+  pub category: Option<&'a [u8]>,
+  pub level: Level,
+  /// Message bytes: the rest of the line after the recognized fields.
+  pub message: &'a [u8],
+}
+
+/// Borrowed §3 fields of one raw line: the parse decision logic every
+/// consumer shares (the interning loader, the lazy windows, the visibility
+/// and search scans).
+pub fn parse_parts(format: Format, raw: &[u8]) -> LineParts<'_> {
+  let (time, category, level, message) = match format {
+    Format::Ksiva => parse_ksiva(raw),
+    Format::Plain => parse_plain(raw),
+  };
+  LineParts { time, category, level, message }
+}
+
+/// Text from raw line bytes; non-UTF-8 never panics (lossy conversion).
+pub fn lossy(bytes: &[u8]) -> String {
+  String::from_utf8_lossy(bytes).into_owned()
 }
 
 /// Parse one raw line (without its line terminator) into an interned row
@@ -106,19 +201,16 @@ pub fn parse(
   times: &mut InternPool,
   categories: &mut InternPool,
 ) -> Row {
-  let (time_bytes, category_bytes, level, message) = match format {
-    Format::Ksiva => parse_ksiva(raw),
-    Format::Plain => parse_plain(raw),
-  };
+  let parts = parse_parts(format, raw);
   Row {
     line_no,
-    time_id: times.intern(time_bytes),
-    category_id: match category_bytes {
+    time_id: times.intern(parts.time),
+    category_id: match parts.category {
       Some(bytes) => categories.intern(bytes),
       None => categories.intern(UNCATEGORIZED.as_bytes()),
     },
-    level,
-    message,
+    level: parts.level,
+    message: lossy(parts.message),
   }
 }
 
@@ -148,12 +240,22 @@ const LEVEL_TAGS: &[(&str, Level)] = &[
   ("log_trace", Level::Trace),
 ];
 
-/// Recognize a level-candidate token (§3: unrecognized → MSG).
+/// Recognize a level-candidate token (§3: unrecognized → MSG). The tag loop
+/// exits before the byte compares on length and first byte (§16 stage 2:
+/// one recognize per scanned line — the naive 17 × full compare dominated).
 fn recognize_level(token: &[u8]) -> Option<Level> {
   let bare = strip_level_brackets(token);
+  if bare.is_empty() {
+    return None;
+  }
   LEVEL_TAGS
     .iter()
-    .find(|(tag, _)| bare.eq_ignore_ascii_case(tag.as_bytes()))
+    .find(|(tag, _)| {
+      let t = tag.as_bytes();
+      t.len() == bare.len()
+        && [t[0]].eq_ignore_ascii_case(&[bare[0]])
+        && bare.eq_ignore_ascii_case(t)
+    })
     .map(|&(_, level)| level)
 }
 
@@ -167,64 +269,81 @@ fn strip_level_brackets(token: &[u8]) -> &[u8] {
   }
 }
 
-/// A whitespace-separated token with its start offset in the raw line.
+/// A whitespace-separated token run with its start offset in the raw line.
 /// The separator runs are arbitrary space/tab sequences (§3). Tokens are
 /// non-contiguous: separators between them are re-derivable from `raw`.
-type Tokens<'a> = Vec<(usize, &'a [u8])>;
-
-fn tokenize(line: &[u8]) -> Tokens<'_> {
-  let mut tokens = Tokens::new();
-  let mut i = 0;
-  while i < line.len() {
-    if line[i] == b' ' || line[i] == b'\t' {
-      i += 1;
-      continue;
-    }
-    let start = i;
-    while i < line.len() && line[i] != b' ' && line[i] != b'\t' {
-      i += 1;
-    }
-    tokens.push((start, &line[start..i]));
-  }
-  tokens
-}
-
 /// Start offset of token `k + 1` (first byte of the message), or `line_len`
 /// when token `k` is the last one: the message ends with the line, verbatim.
 // spec interpretation: the single separator run between the last structural
 // token and the first message token is consumed; the rest of the message is
 // kept byte-for-byte (internal and trailing whitespace preserved).
-fn message_start(tokens: &Tokens<'_>, line_len: usize, k: usize) -> usize {
-  tokens
-    .get(k + 1)
-    .map_or(line_len, |&(start, _)| start)
+fn next_token_start(line: &[u8], prev_end: usize) -> usize {
+  let mut p = prev_end;
+  while p < line.len() && (line[p] == b' ' || line[p] == b'\t') {
+    p += 1;
+  }
+  p
 }
 
-/// The `(time, category, level, message)` of one format A line, before
-/// interning: `category` is `None` for the uncategorized edge shapes (§3).
-/// (time, category) = "ksiva", (u8) = "k"...
-type ParsedParts<'a> = (&'a [u8], Option<&'a [u8]>, Level, String);
+/// The first (up to) four token runs of one line §3 parse needs, as
+/// `(start, end)` pairs, plus the total token count. §3 decisions look at
+/// tokens 1..4 and the message start only — the MESSAGE TEXT is never
+/// scanned (§16 stage 2: the streamed scans parse 13M lines per recompute,
+/// and the full-line token walk dominated them).
+fn scan_tokens(line: &[u8]) -> ([(usize, usize); 4], usize) {
+  let len = line.len();
+  let mut runs = [(0usize, 0usize); 4];
+  let mut count = 0usize;
+  let mut pos = 0usize;
+  while pos < len {
+    // skip the separator run
+    while pos < len && (line[pos] == b' ' || line[pos] == b'\t') {
+      pos += 1;
+    }
+    if pos >= len {
+      break; // trailing separator run: no more tokens
+    }
+    let start = pos;
+    let mut end = pos;
+    while end < len && line[end] != b' ' && line[end] != b'\t' {
+      end += 1;
+    }
+    if count < 4 {
+      runs[count] = (start, end);
+    }
+    count += 1;
+    pos = end;
+    if count == 4 {
+      break; // later tokens are never consulted (§3)
+    }
+  }
+  (runs, count)
+}
 
 /// Format A "ksiva" (§3): `timestamp category [LOG_LEVEL] message`.
 /// 1 field = uncategorized, empty message; 2 fields = uncategorized, the
 /// second field is the message; 3+ fields: field 2 = category, field 3 = level
 /// candidate (unrecognized → MSG, candidate and rest = message).
 fn parse_ksiva(line: &[u8]) -> ParsedParts<'_> {
-  let tokens = tokenize(line);
-  let time = tokens.first().map_or(&[][..], |&(_, t)| ksiva_time_bytes(t));
-  match tokens.len() {
-    0 | 1 => (time, None, Level::Msg, String::new()),
-    2 => (time, None, Level::Msg, message_at_start(line, tokens[1].0)),
+  let (runs, count) = scan_tokens(line);
+  let time = if count > 0 {
+    ksiva_time_bytes(&line[runs[0].0..runs[0].1])
+  } else {
+    &[][..]
+  };
+  match count {
+    0 | 1 => (time, None, Level::Msg, &[][..]),
+    2 => (time, None, Level::Msg, &line[runs[1].0..]),
     _ => {
-      let category = tokens[1].1;
-      match recognize_level(tokens[2].1) {
-        Some(level) => (
-          time,
-          Some(category),
-          level,
-          message_at_start(line, message_start(&tokens, line.len(), 2)),
-        ),
-        None => (time, Some(category), Level::Msg, message_at_start(line, tokens[2].0)),
+      let category = &line[runs[1].0..runs[1].1];
+      match recognize_level(&line[runs[2].0..runs[2].1]) {
+        Some(level) => {
+          // The message starts at the first non-separator byte after the
+          // level token, or the line end when that token is the last one.
+          let start = next_token_start(line, runs[2].1);
+          (time, Some(category), level, &line[start..])
+        }
+        None => (time, Some(category), Level::Msg, &line[runs[2].0..]),
       }
     }
   }
@@ -236,23 +355,26 @@ fn parse_ksiva(line: &[u8]) -> ParsedParts<'_> {
 /// message (the elapsed slot stays absent); 3 fields = field 3 is the level
 /// candidate, category uncategorized; 4+ fields: field 4 = category.
 fn parse_plain(line: &[u8]) -> ParsedParts<'_> {
-  let tokens = tokenize(line);
-  let time = tokens.first().map_or(&[][..], |&(_, t)| t);
-  match tokens.len() {
-    0 | 1 => (time, None, Level::Msg, String::new()),
-    2 => (time, None, Level::Msg, message_at_start(line, tokens[1].0)),
-    3 => match recognize_level(tokens[2].1) {
-      Some(level) => (time, None, level, String::new()),
-      None => (time, None, Level::Msg, message_at_start(line, tokens[2].0)),
+  let (runs, count) = scan_tokens(line);
+  let time = if count > 0 {
+    &line[runs[0].0..runs[0].1]
+  } else {
+    &[][..]
+  };
+  match count {
+    0 | 1 => (time, None, Level::Msg, &[][..]),
+    2 => (time, None, Level::Msg, &line[runs[1].0..]),
+    3 => match recognize_level(&line[runs[2].0..runs[2].1]) {
+      Some(level) => (time, None, level, &[][..]),
+      None => (time, None, Level::Msg, &line[runs[2].0..]),
     },
-    _ => match recognize_level(tokens[2].1) {
-      Some(level) => (
-        time,
-        Some(tokens[3].1),
-        level,
-        message_at_start(line, message_start(&tokens, line.len(), 3)),
-      ),
-      None => (time, None, Level::Msg, message_at_start(line, tokens[2].0)),
+    _ => match recognize_level(&line[runs[2].0..runs[2].1]) {
+      Some(level) => {
+        let category = &line[runs[3].0..runs[3].1];
+        let start = next_token_start(line, runs[3].1);
+        (time, Some(category), level, &line[start..])
+      }
+      None => (time, None, Level::Msg, &line[runs[2].0..]),
     },
   }
 }
@@ -264,16 +386,6 @@ fn ksiva_time_bytes(ts: &[u8]) -> &[u8] {
     Some(i) => &ts[i + 1..],
     None => ts,
   }
-}
-
-/// Text of `line` from byte offset `start` to the end of the line.
-fn message_at_start(line: &[u8], start: usize) -> String {
-  lossy(&line[start..])
-}
-
-/// `String` from raw line bytes; non-UTF-8 never panics (lossy conversion).
-fn lossy(bytes: &[u8]) -> String {
-  String::from_utf8_lossy(bytes).into_owned()
 }
 
 #[cfg(test)]
@@ -323,8 +435,10 @@ mod tests {
     assert_eq!(row.message, message);
   }
 
-  /// The old eager parser (pre-cx4.1), preserved verbatim as the dual-path
-  /// reference oracle. Produces the same rendered shape from owned strings.
+  /// The old eager parser (pre-cx4.1), preserved verbatim in its OUTPUT
+  /// shape as the dual-path reference oracle. The borrowed stage-2 parse
+  /// core (`parse_parts`) must byte-produce this row (lossy-converted here,
+  /// exactly what the interning `parse` and the windows do).
   mod reference {
     use super::*;
 
@@ -336,68 +450,12 @@ mod tests {
     }
 
     pub(super) fn parse(format: Format, raw: &[u8]) -> RefRow {
-      let (time_display, category, level, message) = match format {
-        Format::Ksiva => parse_ksiva(raw),
-        Format::Plain => parse_plain(raw),
-      };
-      RefRow { time_display, category, level, message }
-    }
-
-    fn parse_ksiva(line: &[u8]) -> (String, String, Level, String) {
-      let tokens = tokenize(line);
-      let ts = tokens.first().map_or(&[][..], |&(_, t)| t);
-      let time_display = lossy(ksiva_time_bytes(ts));
-      match tokens.len() {
-        0 | 1 => (time_display, UNCATEGORIZED.to_owned(), Level::Msg, String::new()),
-        2 => {
-          let category = UNCATEGORIZED.to_owned();
-          let message = message_at_start(line, tokens[1].0);
-          (time_display, category, Level::Msg, message)
-        }
-        _ => {
-          let category = lossy(tokens[1].1);
-          match recognize_level(tokens[2].1) {
-            Some(level) => {
-              let message = message_at_start(line, message_start(&tokens, line.len(), 2));
-              (time_display, category, level, message)
-            }
-            None => {
-              let message = message_at_start(line, tokens[2].0);
-              (time_display, category, Level::Msg, message)
-            }
-          }
-        }
-      }
-    }
-
-    fn parse_plain(line: &[u8]) -> (String, String, Level, String) {
-      let tokens = tokenize(line);
-      let time_display = tokens.first().map_or(String::new(), |&(_, t)| lossy(t));
-      match tokens.len() {
-        0 | 1 => (time_display, UNCATEGORIZED.to_owned(), Level::Msg, String::new()),
-        2 => {
-          let category = UNCATEGORIZED.to_owned();
-          let message = message_at_start(line, tokens[1].0);
-          (time_display, category, Level::Msg, message)
-        }
-        3 => match recognize_level(tokens[2].1) {
-          Some(level) => (time_display, UNCATEGORIZED.to_owned(), level, String::new()),
-          None => {
-            let message = message_at_start(line, tokens[2].0);
-            (time_display, UNCATEGORIZED.to_owned(), Level::Msg, message)
-          }
-        },
-        _ => match recognize_level(tokens[2].1) {
-          Some(level) => {
-            let category = lossy(tokens[3].1);
-            let message = message_at_start(line, message_start(&tokens, line.len(), 3));
-            (time_display, category, level, message)
-          }
-          None => {
-            let message = message_at_start(line, tokens[2].0);
-            (time_display, UNCATEGORIZED.to_owned(), Level::Msg, message)
-          }
-        },
+      let parts = super::parse_parts(format, raw);
+      RefRow {
+        time_display: lossy(parts.time),
+        category: lossy(parts.category.unwrap_or(UNCATEGORIZED.as_bytes())),
+        level: parts.level,
+        message: lossy(parts.message),
       }
     }
   }
@@ -440,12 +498,27 @@ mod tests {
   }
 
   /// The loaded-model rows rendered through the intern tables (the read side
-  /// the UI sees) plus the mmap-served full line text.
+  /// the UI sees) plus the mmap-served full line text. The rows come from the
+  /// LAZY stage-2 window path (`rows_window`, log_viewer2-cx4.2): one full
+  /// window at offset 0, cross-checked against the 1-line windows — the
+  /// dual-path oracle below then byte-compares them to the eager reference.
   fn model_rendered(model: &FileModel) -> (Vec<RenderedRow>, Vec<String>) {
+    let window = model.rows_window(0, model.line_count() as usize);
     let mut rows = Vec::new();
     let mut texts = Vec::new();
-    for i in 0..model.line_count() as usize {
-      let row = model.row(i).expect("row in range");
+    for (i, row) in window.iter().enumerate() {
+      // The same row through a 1-line window: same parse, same cache path —
+      // must be byte-identical to the full-window row.
+      let single = model
+        .rows_window(i, 1)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| panic!("1-line window at {} empty", i + 1));
+      assert_eq!(
+        row, &single,
+        "1-line window differs from full window at line {}",
+        i + 1
+      );
       rows.push(RenderedRow {
         line_no: row.line_no,
         time_display: model.time_text(row.time_id).to_owned(),

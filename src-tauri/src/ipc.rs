@@ -138,8 +138,8 @@ pub fn to_load_result(model: &FileModel, load_ms: u32) -> LoadResult {
 pub fn to_row_dto(model: &FileModel, row: &logviewer_core::parser::Row) -> RowDto {
   RowDto {
     line_no: row.line_no,
-    time_display: model.time_text(row.time_id).to_owned(),
-    category: model.category_text(row.category_id).to_owned(),
+    time_display: model.time_text(row.time_id),
+    category: model.category_text(row.category_id),
     level: level_name(row.level).to_owned(),
     message: row.message.clone(),
     raw: model.line_text(row.line_no as usize - 1).into_owned(),
@@ -644,6 +644,10 @@ pub(crate) fn get_rows_inner(
 /// filling for active highlight rules — shared verbatim by get_rows and the
 /// transition frame's window. Locks `hl` itself (file→vis are already held
 /// by the caller; the hl lock comes last, as everywhere the three are taken).
+///
+/// The rows come from LAZY windows (stage 2, log_viewer2-cx4.2): the cached
+/// 1-based line numbers are grouped into contiguous runs and every run is one
+/// `rows_window` fetch, so a steady-state page hits the model's window cache.
 pub(crate) fn rows_between(
   lines: &[u32],
   start: usize,
@@ -656,12 +660,10 @@ pub(crate) fn rows_between(
   // A cheap guard first: with no active rule every row gets an empty spans
   // list (to_row_dto default) and nothing else is computed.
   let has_active = hl.engine.rules().iter().any(|h| h.enabled);
-  Ok(window
+  let rows = rows_for_lines(model, window);
+  Ok(rows
     .iter()
-    .map(|&line| {
-      let row = model
-        .row(line as usize - 1)
-        .expect("cached visible lines exist in the model");
+    .map(|row| {
       let mut dto = to_row_dto(model, row);
       if has_active {
         dto.spans = row_span_dtos(&hl, row);
@@ -669,6 +671,25 @@ pub(crate) fn rows_between(
       dto
     })
     .collect::<Vec<_>>())
+}
+
+/// The rows behind the ascending 1-based cached line numbers: contiguous runs
+/// of line numbers become one `rows_window(start, len)` fetch each. The cache
+/// is derived from the loaded model, so every run parses in bounds and the
+/// fetched `Row::line_no`s match the requested line numbers byte for byte.
+fn rows_for_lines(model: &FileModel, window: &[u32]) -> Vec<logviewer_core::parser::Row> {
+  let mut rows = Vec::with_capacity(window.len());
+  let mut i = 0;
+  while i < window.len() {
+    let start = window[i] as usize - 1;
+    let mut len = 1;
+    while i + len < window.len() && window[i + len] == window[i] + len as u32 {
+      len += 1;
+    }
+    rows.extend(model.rows_window(start, len));
+    i += len;
+  }
+  rows
 }
 
 /// The whole transition decision in one transaction (spec
@@ -782,12 +803,13 @@ pub(crate) fn search_visible_inner(
   let mut positions = Vec::new();
   for (idx, &line) in lines.iter().enumerate() {
     let index = line as usize - 1; // 1-based line -> 0-based row (contract)
-    let row = model
-      .row(index)
-      .expect("cached visible lines exist in the model");
+    // The line number is the position in the file itself (stage 2: no row
+    // parse in the search pass — the raw text carries everything a search
+    // matcher needs, and the cached list is derived from the same model).
+    let line_no = u32::try_from(index + 1).unwrap_or(u32::MAX);
     // The same lossy line text the §7 engine filters on (from the mmap).
     let text = model.line_text(index);
-    if matcher.matches(&text, row.line_no) {
+    if matcher.matches(&text, line_no) {
       positions.push(idx as u32);
     }
   }
@@ -1468,7 +1490,8 @@ mod tests {
         ("trace", 0)
       ]
     );
-    let row = to_row_dto(&model, model.row(1).expect("row 2 exists"));
+    let parsed = model.parsed_row(1).expect("row 2 exists");
+    let row = to_row_dto(&model, &parsed);
     assert_eq!(row.line_no, 2);
     assert_eq!(row.level, "error");
     assert_eq!(row.message, "bracketed");

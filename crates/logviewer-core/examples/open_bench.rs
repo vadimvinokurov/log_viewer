@@ -3,14 +3,15 @@
 //! Measures, for one file: open latency (LoadStats), peak RSS (getrusage),
 //! and the per-operation costs of the perf report: full search pass, plain
 //! and regex filter recompute, category toggle recompute, level toggle
-//! recompute (Visibility::visible_with_counts, one pass per toggle).
+//! recompute (Visibility::visible_with_counts, one pass per toggle), and the
+//! lazy-window page parse latency (fresh parse vs LRU-cached refetch).
 //! Run: cargo run --release -p logviewer-core --example open_bench -- <path>
 
 use std::io::Write;
 use std::time::Instant;
 
 use logviewer_core::matching::Matcher;
-use logviewer_core::parser::Level;
+use logviewer_core::parser::{parse_parts, Level};
 use logviewer_core::simple_query;
 use logviewer_core::visibility::Visibility;
 use logviewer_core::workspace::FileModel;
@@ -42,33 +43,23 @@ fn main() {
   let _ = writeln!(out, "wall_total_s={:.3}", t0.elapsed().as_secs_f64());
   let _ = writeln!(out, "maxrss_gib={:.2}", maxrss_bytes() as f64 / (1 << 30) as f64);
   let _ = writeln!(out, "lines={}", model.line_count());
-  // Memory-composition diagnostics: row structs + message heap (allocator
-  // chunks, capacity) + offsets + intern tables vs the mapped view (on
-  // darwin the release driver cannot drop mapped pages, so the file size is
-  // a lower bound of the resident view; on linux MADV_DONTNEED frees it).
+  // Memory-composition diagnostics (stage 2: no rows vector, no message
+  // heap — the resident data is the offsets index + the intern tables; the
+  // mapped view is charged only where window reads touch it).
   let n = model.line_count() as usize;
-  let mut msg_bytes = 0usize;
-  for row in model.rows_slice(0, n) {
-    msg_bytes += row.message.capacity();
-  }
   let _ = writeln!(
     out,
-    "rows_bytes={:.2} msg_heap={:.2} offsets_bytes={:.2} times_bytes={:.2} (GiB)",
-    (n * std::mem::size_of::<logviewer_core::parser::Row>()) as f64 / (1 << 30) as f64,
-    msg_bytes as f64 / (1 << 30) as f64,
+    "offsets_bytes={:.2} intern_times={} intern_categories={} (GiB / entries)",
     (n * 8) as f64 / (1 << 30) as f64,
-    (model.interned_times() * (std::mem::size_of::<String>() + 16))
-      as f64
-        / (1 << 30) as f64
+    model.interned_times(),
+    model.interned_categories()
   );
   // Load-peak diagnostics (peak-so-far is monotonic, so this reads the RSS
   // the load itself consumed before the measured ops disturb the picture).
   let _ = writeln!(
     out,
-    "load_peak_gib={:.2} intern_times={} intern_categories={}",
-    maxrss_bytes() as f64 / (1 << 30) as f64,
-    model.interned_times(),
-    model.interned_categories()
+    "load_peak_gib={:.2}",
+    maxrss_bytes() as f64 / (1 << 30) as f64
   );
   for level in [
     Level::Critical,
@@ -81,23 +72,67 @@ fn main() {
     let _ = writeln!(out, "level_{}={}", format!("{level:?}").to_lowercase(), model.level_count(level));
   }
 
+  // Full search pass (§16 stage 2): a borrowed streaming scan — parse_parts
+  // per line, the message lossy-converted only when valid UTF-8 borrows do
+  // not apply, no per-row owned Strings beyond the lossy Cow, no rows. The
+  // memchr needle prefilter (decided design: "memchr for the needle") skips
+  // the borrowed parse for lines the term cannot be inside at all; it is
+  // exact for ASCII lines and falls back to the full parse otherwise (a
+  // non-ASCII byte could unicode-fold to ASCII text).
+  const TERM: &str = "error";
+  let query = simple_query::parse(&format!("\"{TERM}\"")).unwrap();
+  let term_bytes = TERM.as_bytes();
+  fn raw_contains_ci(line: &[u8], term: &[u8]) -> bool {
+    if !line.is_ascii() {
+      return true;
+    }
+    memchr::memchr2_iter(term[0], term[0].to_ascii_uppercase(), line).any(|pos| {
+      let end = pos + term.len();
+      end <= line.len() && line[pos..end].eq_ignore_ascii_case(term)
+    })
+  }
   let n = model.line_count() as usize;
-  let query = simple_query::parse("\"error\"").unwrap();
   let ts = Instant::now();
   let mut hits = 0_usize;
-  for i in 0..n {
-    let line = &model.row(i).unwrap().message;
-    if simple_query::eval(&query, line) {
+  model.scan_lines(&mut |_line_no, line| {
+    if !raw_contains_ci(line, term_bytes) {
+      return;
+    }
+    let parts = parse_parts(model.format(), line);
+    let message = String::from_utf8_lossy(parts.message);
+    if simple_query::eval(&query, message.as_ref()) {
       hits += 1;
     }
-  }
+  });
   let _ = writeln!(
     out,
-    "search_message_only_s={:.3} hits={hits}",
+    "search_message_only_s={:.3} hits={hits} (of {n} lines)",
     ts.elapsed().as_secs_f64()
   );
 
-  // --- Visibility recomputes: one pass over the model per operation. ---
+  // --- Lazy window page parse latency (the scroll first-render cost). ---
+  // A page at 50% of the file, the shape the shell's table fetches; the
+  // fresh parse runs once, the same window through the cache must be ~0.
+  const PAGE: usize = 100;
+  let mid = n / 2;
+  let ts = Instant::now();
+  let page_rows = model.rows_window(mid, PAGE);
+  let _ = writeln!(
+    out,
+    "window_fresh_s={:.4} rows={}",
+    ts.elapsed().as_secs_f64(),
+    page_rows.len()
+  );
+  let ts = Instant::now();
+  let cached_rows = model.rows_window(mid, PAGE);
+  let _ = writeln!(
+    out,
+    "window_cached_s={:.4} identical={}",
+    ts.elapsed().as_secs_f64(),
+    cached_rows == page_rows
+  );
+
+  // --- Visibility recomputes: one streaming scan per operation. ---
   // The app enables every distinct category path AND its ancestor prefixes
   // at load (ipc::repopulate_categories walks the `/`-parts), so a realistic
   // Visibility starts with the full whitelist.

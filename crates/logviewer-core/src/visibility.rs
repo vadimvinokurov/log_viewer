@@ -141,56 +141,89 @@ impl Visibility {
     self.visible_with_counts(model).1
   }
 
-  /// One shared walk over the rows (§7, the single pass behind both
-  /// `visible_lines` and `level_counts_excluding_levels`): fills the
-  /// visible-line list AND the §11 per-level counters from the same
-  /// pre-level row stream, so a snapshot after a mutation costs one pass
-  /// instead of two. The line rule is the full §7 formula
-  /// `pinned OR (filters OR none) AND category`, AND level enabled (the pin
-  /// bypasses the level toggle as well); the counters ignore the level
-  /// toggles and count pinned rows at their own level.
+  /// One shared streaming walk over the lines (§7, §16 stage 2 — the single
+  /// pass behind both `visible_lines` and `level_counts_excluding_levels`):
+  /// fills the visible-line list AND the §11 per-level counters from the same
+  /// pre-level line stream. Lines are BORROWED from the streamed scan — no
+  /// owned per-row Strings, no Row materialization; the level, category and
+  /// filter inputs come off `parse_parts` per line. The line rule is the full
+  /// §7 formula `pinned OR (filters OR none) AND category`, AND level enabled
+  /// (the pin bypasses the level toggle as well); the counters ignore the
+  /// level toggles and count pinned rows at their own level.
   pub fn visible_with_counts(&self, model: &FileModel) -> (Vec<u32>, [u64; 6]) {
     // The interned-path index is rebuilt per recompute from the model's
     // distinct categories only — O(distinct paths), not O(rows).
     let index = CategoryIndex::build(model, &self.categories_enabled);
     let mut lines = Vec::new();
     let mut counts = [0_u64; 6];
-    let count = model.line_count() as usize;
-    for i in 0..count {
-      let Some(row) = model.row(i) else { break };
-      // Lossy UTF-8 of the full line, served off the retained mmap; no
-      // allocation when the bytes are valid UTF-8 (§16 stage 1).
-      let text = model.line_text(i);
-      let pinned = self.pinned(&text, row.line_no);
-      if !pinned
-        && !(self.matches_any_filter(&text, row.line_no)
-          && index.row_allowed(self, model.category_text(row.category_id)))
-      {
-        continue;
+    // When no pin and no ACTIVE filter exists, nothing judges the line text
+    // — the whole-line lossy copy (profiled at ~2x the parse cost over 13M
+    // lines, §16 stage 2) is skipped and the walk uses only the borrowed
+    // parse's category and level fields.
+    let no_criteria = self.pins.is_empty() && self.filters.iter().all(|c| !c.enabled);
+    model.scan_lines(&mut |line_no, line| {
+      if no_criteria {
+        // Pure category/level walk: the borrowed parse, no line-text copy.
+        let parts = crate::parser::parse_parts(model.format(), line);
+        // Intern-table semantics: a missing category is the `uncategorized`
+        // constant (§3); the lossy text is what the intern table would hold.
+        let category = String::from_utf8_lossy(
+          parts.category.unwrap_or(crate::parser::UNCATEGORIZED.as_bytes()),
+        );
+        if !index.row_allowed(self, &category) {
+          return;
+        }
+        counts[level_index(parts.level)] += 1;
+        if self.levels_enabled[level_index(parts.level)] {
+          lines.push(line_no);
+        }
+        return;
       }
-      counts[level_index(row.level)] += 1;
-      if pinned || self.levels_enabled[level_index(row.level)] {
-        lines.push(row.line_no);
+      // Lossy UTF-8 of the full raw line: borrowed when the bytes are valid
+      // (no allocation), the same text the §7 engine matched on in stage 1.
+      let text = String::from_utf8_lossy(line);
+      let pinned = self.pinned(&text, line_no);
+      // Text filters run on the raw line text first (stage 2): a row that no
+      // active filter selects (and no pin holds) skips the borrowed parse —
+      // the level and category fields it would need are never read. A pinned
+      // row bypasses every mechanism (§12).
+      if !pinned && !self.matches_any_filter(&text, line_no) {
+        return;
       }
-    }
+      let parts = crate::parser::parse_parts(model.format(), line);
+      // Intern-table semantics: a missing category is the `uncategorized`
+      // constant (§3); the lossy text is what the intern table would hold.
+      let category = String::from_utf8_lossy(
+        parts.category.unwrap_or(crate::parser::UNCATEGORIZED.as_bytes()),
+      );
+      if !pinned && !index.row_allowed(self, &category) {
+        return;
+      }
+      counts[level_index(parts.level)] += 1;
+      if pinned || self.levels_enabled[level_index(parts.level)] {
+        lines.push(line_no);
+      }
+    });
     (lines, counts)
   }
 
   #[cfg(test)]
   /// The naive combined walk — the dual-path test oracle: identical
   /// row-by-row decisions to `visible_with_counts`, but every passing row
-  /// re-walks its `/`-separated ancestor prefixes against the whitelist.
+  /// re-walks its `/`-separated ancestor prefixes against the whitelist
+  /// (rows come from the lazy windows; the window path itself is covered by
+  /// the parser dual-path tests to be byte-identical to the eager reference).
   fn visible_with_counts_reference(&self, model: &FileModel) -> (Vec<u32>, [u64; 6]) {
     let mut lines = Vec::new();
     let mut counts = [0_u64; 6];
     let count = model.line_count() as usize;
     for i in 0..count {
-      let Some(row) = model.row(i) else { break };
+      let Some(row) = model.parsed_row(i) else { break };
       let text = model.line_text(i);
       let pinned = self.pinned(&text, row.line_no);
       if !pinned
         && !(self.matches_any_filter(&text, row.line_no)
-          && self.category_allowed_reference(model.category_text(row.category_id)))
+          && self.category_allowed_reference(&model.category_text(row.category_id)))
       {
         continue;
       }

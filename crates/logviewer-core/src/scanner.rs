@@ -9,6 +9,7 @@
 use std::cell::Cell;
 use std::fs;
 use std::io;
+use std::io::Read as _;
 use std::path::Path;
 
 use memmap2::Mmap;
@@ -158,6 +159,173 @@ fn release_pages(mmap: &Mmap, from: usize, len: usize) {
 fn release_bound(offset: u64, page: u64) -> u64 {
   offset / page * page
 }
+
+// ------------------------------------------------------------ streamed lines
+//
+// Sequential full-pass line reader (§16 stage 2, log_viewer2-cx4.2). The
+// bulk passes of the loaded model — the load itself and every visibility /
+// search recompute — walk the file through a buffered `read()` stream, NOT
+// through the mmap: on darwin mapped-file pages a bulk walk touches stay
+// resident for the process lifetime (cx4.1 notes: madvise/MS_KILLPAGES leave
+// file-backed RSS unchanged), and peak RSS is the acceptance metric. The
+// mmap stays reserved for random WINDOW serving (`FileModel::line_bytes`).
+
+/// Byte size of the stream's read buffer (one `read()` per refill).
+const STREAM_CHUNK: usize = 1024 * 1024;
+
+/// One sequential pass over a file's lines: absolute start offset plus the
+/// terminator-less (`\r`-trimmed) line bytes, borrowed from the internal
+/// buffer between calls. The lines it yields are the same slices
+/// `build_offsets` + `line_at` produce (tested as a dual-path oracle).
+pub trait LineFeed {
+  /// `(line_start, line_bytes)` of the next line; `None` at end of input.
+  /// IO errors propagate (the caller stops; a partial walk of a failing
+  /// source is like a source that shrank after the load).
+  fn next_line(&mut self) -> std::io::Result<Option<(u64, std::borrow::Cow<'_, [u8]>)>>;
+}
+
+/// Buffered line reader over a real file: `read()` chunks, with a carry
+/// buffer for the rare line that straddles a chunk edge (owned copy, one
+/// small allocation per chunk boundary).
+pub struct LineStream {
+  file: fs::File,
+  buf: Vec<u8>,
+  /// Filled bytes of `buf`.
+  len: usize,
+  /// Scan cursor within `buf` (start of the line being assembled).
+  lo: usize,
+  /// Absolute file offset of `buf[0]` (moves on every buffer reset).
+  base: u64,
+  /// Bytes of the straddling line carried over from previous chunk(s).
+  pending: Vec<u8>,
+  /// Absolute offset of `pending[0]` (frozen at the first append).
+  pending_start: u64,
+  eof: bool,
+}
+
+impl LineStream {
+  pub fn open(path: &Path) -> io::Result<LineStream> {
+    Self::with_chunk(path, STREAM_CHUNK)
+  }
+
+  /// Reader with an explicit chunk size — test-only in practice (a tiny
+  /// chunk forces straddle cases the default one MiB buffer does not hit).
+  pub fn with_chunk(path: &Path, chunk: usize) -> io::Result<LineStream> {
+    Ok(LineStream {
+      file: fs::File::open(path)?,
+      buf: vec![0; chunk.max(1)],
+      len: 0,
+      lo: 0,
+      base: 0,
+      pending: Vec::new(),
+      pending_start: 0,
+      eof: false,
+    })
+  }
+
+  /// Absolute offset of the line the next successful `next_line` returns.
+  fn line_start(&self) -> u64 {
+    if self.pending.is_empty() {
+      self.base + self.lo as u64
+    } else {
+      self.pending_start
+    }
+  }
+}
+
+impl LineFeed for LineStream {
+  fn next_line(&mut self) -> std::io::Result<Option<(u64, std::borrow::Cow<'_, [u8]>)>> {
+    loop {
+      if let Some(k) = memchr::memchr(b'\n', &self.buf[self.lo..self.len]) {
+        let k = self.lo + k; // '\n' index inside buf
+        let line_end = if k > self.lo && self.buf[k - 1] == b'\r' {
+          k - 1
+        } else {
+          k
+        };
+        let start = self.line_start();
+        let out = if self.pending.is_empty() {
+          std::borrow::Cow::Borrowed(&self.buf[self.lo..line_end])
+        } else {
+          // The straddling line: carry + the current segment, then owned.
+          self.pending.extend_from_slice(&self.buf[self.lo..line_end]);
+          std::borrow::Cow::Owned(std::mem::take(&mut self.pending))
+        };
+        self.lo = k + 1; // next scan position; `base` still covers buf[0]
+        return Ok(Some((start, out)));
+      }
+      if !self.eof {
+        // No terminator in the unscanned region: carry the bytes over and
+        // refill. The carried bytes' absolute offset freezes BEFORE the
+        // buffer window moves (only once, while the carry is still empty).
+        if self.pending.is_empty() {
+          self.pending_start = self.line_start();
+        }
+        self.pending.extend_from_slice(&self.buf[self.lo..self.len]);
+        // All of buf is consumed (the carry holds [lo..len]); the next read
+        // starts at the file offset after it.
+        self.base += self.len as u64;
+        self.lo = 0;
+        self.len = 0;
+        let read = self.file.read(&mut self.buf)?;
+        if read == 0 {
+          self.eof = true;
+        } else {
+          self.len = read;
+        }
+        continue;
+      }
+      // EOF and no trailing newline: the final line is whatever remains.
+      let start = self.line_start();
+      let bytes: std::borrow::Cow<[u8]> = if !self.pending.is_empty() {
+        let mut taken = std::mem::take(&mut self.pending);
+        if taken.last() == Some(&b'\r') {
+          taken.pop();
+        }
+        std::borrow::Cow::Owned(taken)
+      } else if self.lo < self.len {
+        let mut tail = self.buf[self.lo..self.len].to_vec();
+        if tail.last() == Some(&b'\r') {
+          tail.pop();
+        }
+        self.lo = self.len;
+        std::borrow::Cow::Owned(tail)
+      } else {
+        return Ok(None);
+      };
+      return Ok(Some((start, bytes)));
+    }
+  }
+}
+
+/// Fallback line feed straight off a retained mmap + offsets index (the
+/// pre-stage-2 walk): used when the source file no longer opens at scan
+/// time (deleted / moved after load). Same line bytes as the stream would
+/// yield for the same content, by construction of `line_at`.
+pub struct MmapLines<'m> {
+  data: &'m [u8],
+  offsets: &'m [u64],
+  i: usize,
+}
+
+impl<'m> MmapLines<'m> {
+  pub fn new(data: &'m [u8], offsets: &'m [u64]) -> MmapLines<'m> {
+    MmapLines { data, offsets, i: 0 }
+  }
+}
+
+impl LineFeed for MmapLines<'_> {
+  fn next_line(&mut self) -> std::io::Result<Option<(u64, std::borrow::Cow<'_, [u8]>)>> {
+    if self.i >= self.offsets.len() {
+      return Ok(None);
+    }
+    let start = self.offsets[self.i];
+    let line = line_at(self.data, self.offsets, self.i);
+    self.i += 1;
+    Ok(Some((start, std::borrow::Cow::Borrowed(line))))
+  }
+}
+
 
 pub struct Scanner {
   /// None for an empty file (memmap2 cannot map a zero-length file); the
@@ -408,6 +576,95 @@ mod tests {
     release_pages(&mmap, 0, page);
     // The whole mapping still reads back byte-for-byte.
     assert_eq!(&mmap[..], &data[..]);
+    let _ = std::fs::remove_file(&path);
+  }
+
+  // ------------------------------------------------- streamed lines (cx4.2)
+
+  /// Dual-path oracle for the buffered line stream (stage 2): the streamed
+  /// (start, line) pairs must produce exactly the offsets `build_offsets`
+  /// computes, and every streamed line must equal the mmap-served line text
+  /// at that offset, over adversarial in-memory inputs and the fixtures.
+  fn stream_cases() -> Vec<Vec<u8>> {
+    let fixture = |name: &str| {
+      std::fs::read(std::path::Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures"
+      ))
+      .join(name))
+      .unwrap_or_else(|e| panic!("read fixture {name}: {e}"))
+    };
+    vec![
+      Vec::new(),
+      b"\n".to_vec(),
+      b"single".to_vec(),
+      b"trailing\n".to_vec(),
+      b"\r\n\r\n".to_vec(),
+      b"a\r\nb\nc\n\n\r\nd".to_vec(),
+      // Chunk-boundary straddling: a long line, then many tiny ones, so
+      // lines start and end inside, across and around chunk edges.
+      vec![b'x'; 3 * STREAM_CHUNK + 7],
+      (0..2_000).flat_map(|i| {
+        let mut v = format!("line-{i}").into_bytes();
+        v.push(b'\n');
+        v
+      })
+      .collect::<Vec<u8>>(),
+      fixture("ksiva.log"),
+      fixture("crlf.log"),
+      fixture("edge.log"),
+      fixture("empty.log"),
+      fixture("no_trailing_newline.log"),
+    ]
+  }
+
+  #[test]
+  fn line_stream_matches_build_offsets_dual_path() {
+    let dir = std::env::temp_dir();
+    for (case, data) in stream_cases().into_iter().enumerate() {
+      let path = dir.join(format!("lv_stream_dp-{}.log", std::process::id()));
+      std::fs::write(&path, &data).unwrap_or_else(|e| panic!("write {path:?}: {e}"));
+      // A tiny chunk: lines must straddle chunk edges in every position.
+      let mut stream = LineStream::with_chunk(&path, 4).unwrap();
+      let mut streamed: Vec<u64> = Vec::new();
+      let mut lines: Vec<Vec<u8>> = Vec::new();
+      while let Ok(Some((start, line))) = stream.next_line() {
+        streamed.push(start);
+        lines.push(line.into_owned());
+      }
+      let offsets = build_offsets(&data);
+      assert_eq!(
+        streamed, offsets,
+        "case {case}: streamed line starts diverge from build_offsets"
+      );
+      for (i, line) in lines.iter().enumerate() {
+        assert_eq!(
+          line.as_slice(),
+          line_at(&data, &offsets, i),
+          "case {case}: streamed line {i} bytes mismatch"
+        );
+      }
+      let _ = std::fs::remove_file(&path);
+    }
+  }
+
+  /// The default chunk size still works end to end on a multi-chunk file.
+  #[test]
+  fn line_stream_default_chunk_walks_multichunk_file() {
+    let dir = std::env::temp_dir();
+    let path = dir.join(format!("lv_stream_default-{}.log", std::process::id()));
+    // A little over four chunks: several sequential reads, no straddles.
+    let data: Vec<u8> = (0..5 * STREAM_CHUNK / 8)
+      .map(|i| if i % 40 == 36 { b'\n' } else { b'a' + (i % 26) as u8 })
+      .collect();
+    std::fs::write(&path, &data).unwrap();
+    let mut stream = LineStream::open(&path).unwrap();
+    let mut streamed: Vec<u64> = Vec::new();
+    while let Ok(Some((start, line))) = stream.next_line() {
+      streamed.push(start);
+      assert!(line.iter().all(|&b| b.is_ascii_lowercase()));
+    }
+    assert_eq!(streamed, build_offsets(&data), "default-chunk offsets");
     let _ = std::fs::remove_file(&path);
   }
 }

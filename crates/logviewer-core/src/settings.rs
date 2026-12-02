@@ -771,7 +771,6 @@ mod tests {
     );
     let mut store = Store::open(&dir);
     assert_eq!(store.settings().history_size, 42);
-    let mut store = store;
     store
       .set_settings(Settings {
         history_size: 50,
@@ -854,7 +853,6 @@ mod tests {
     // file; the defaults are written only by the next save.
     assert_eq!(read(&dir, SETTINGS_FILE), "{{{ nope");
     assert_eq!(read(&dir, HISTORY_FILE), "[\"a\",");
-    let mut store = store;
     store.push_history("cmd".to_string()).unwrap();
     assert_eq!(read(&dir, HISTORY_FILE), "[\n  \"cmd\"\n]\n");
   }
