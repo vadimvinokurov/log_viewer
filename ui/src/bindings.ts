@@ -53,6 +53,21 @@ export const commands = {
 	/**  Drop every filter at once (§13: the rmf command). */
 	clearFilters: (options?: InvokeOptions) => __TAURI_INVOKE<null>("clear_filters", undefined, options),
 	/**
+	 *  Add one time range from its raw operand text (design 2026-12-03; the
+	 *  cmdline `:t` payload verbatim). An invalid operand is an Err and adds
+	 *  nothing (FR3).
+	 */
+	addTimeRange: (raw: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("add_time_range", { raw }, options),
+	/**
+	 *  Toggle the time range at `id` (1-based, as the snapshot lists it); out
+	 *  of range is an Err, never a panic.
+	 */
+	setTimeRangeEnabled: (id: number, on: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_time_range_enabled", { id, on }, options),
+	/**  Remove the time range at `id`; out of range is an Err, never a panic. */
+	removeTimeRange: (id: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("remove_time_range", { id }, options),
+	/**  Drop every time range at once (the `:rmt` command). */
+	clearTimeRanges: (options?: InvokeOptions) => __TAURI_INVOKE<null>("clear_time_ranges", undefined, options),
+	/**
 	 *  The persisted command history, oldest first (§13.2). Empty when the
 	 *  store has no entries yet; disk errors already degrade to defaults in the
 	 *  core store, so this command never fails.
@@ -390,6 +405,19 @@ export type SpanDto_Serialize = {
 };
 
 /**
+ *  One time-range criterion of the snapshot (design 2026-12-03). `command`
+ *  is the canonical display WITH the ":t " prefix — the prefix is added
+ *  once, here at the DTO boundary. `id` is the 1-based position in the
+ *  time_ranges list of the LATEST snapshot, the same number the
+ *  set/remove commands take.
+ */
+export type TimeRangeMetaDto = {
+	id: number,
+	command: string,
+	enabled: boolean,
+};
+
+/**
  *  One transactional visibility-transition reply (spec
  *  2026-12-01-transition-frame): the POST-change snapshot plus the window
  *  of the NEW sequence. `window == None` when nothing was captured (no
@@ -498,6 +526,11 @@ export type VisibilitySnapshotDto_Deserialize = {
 	levels: LevelStateDto[],
 	filters: CriterionDto[],
 	pins: CriterionDto[],
+	/**
+	 *  Time ranges (design 2026-12-03), raw snake_case shape: the Time tab's
+	 *  rows, 1-based ids, `command` carrying the ":t " prefix.
+	 */
+	time_ranges: TimeRangeMetaDto[],
 	categories_enabled: string[],
 	/**  §9 highlight rules (they survive reloads; opposite of pins). */
 	highlights: HighlightDto_Deserialize[],
@@ -509,6 +542,11 @@ export type VisibilitySnapshotDto_Serialize = {
 	levels: LevelStateDto[],
 	filters: CriterionDto[],
 	pins: CriterionDto[],
+	/**
+	 *  Time ranges (design 2026-12-03), raw snake_case shape: the Time tab's
+	 *  rows, 1-based ids, `command` carrying the ":t " prefix.
+	 */
+	time_ranges: TimeRangeMetaDto[],
 	categories_enabled: string[],
 	/**  §9 highlight rules (they survive reloads; opposite of pins). */
 	highlights: HighlightDto_Serialize[],

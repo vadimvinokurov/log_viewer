@@ -24,6 +24,7 @@ const RAW_SNAPSHOT = {
     { id: 1, mode: "regex", pattern: "^retry", enabled: false },
   ],
   pins: [{ id: 0, mode: "lineno", pattern: "12034", enabled: true }],
+  time_ranges: [],
   categories_enabled: ["app/main/db", "app"],
   highlights: [
     { id: 0, mode: "plain", pattern: "timeout", enabled: true, color_index: 0, override_color: null },
@@ -185,7 +186,7 @@ describe("snapshot highlights normalization (exx.2, §9)", () => {
 
   it("a snapshot without highlights (stub-only runs) normalizes to an empty list", async () => {
     installStub({ ...emptyRaw(), visibilitySnapshot: async () => ({
-      visible_count: 1, levels: [], filters: [], pins: [], categories_enabled: [],
+      visible_count: 1, levels: [], filters: [], pins: [], time_ranges: [], categories_enabled: [],
       highlights: [],
     }) });
     const snap = await ipc().visibilitySnapshot();
@@ -400,6 +401,7 @@ function emptyRaw(): RawIpc {
       levels: [],
       filters: [],
       pins: [],
+      time_ranges: [],
       categories_enabled: [],
       highlights: [],
     }),

@@ -78,6 +78,7 @@ function rawSnapshot(visibleCount: number): VisibilitySnapshotDto {
     ],
     filters: [],
     pins: [],
+    time_ranges: [],
     categories_enabled: ["app/db"],
     highlights: [],
   };
@@ -407,6 +408,7 @@ describe("headless FHP preset flow (§10.2)", () => {
       filters: filters.map((f, id) => ({ ...f, id })),
       pins: pins.map((p, id) => ({ ...p, id })),
       highlights: highlights.map((h, id) => ({ ...h, id })),
+      time_ranges: [],
       categories_enabled: [],
     });
     return {

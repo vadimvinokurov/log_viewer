@@ -64,6 +64,7 @@ function visibilityStub(options: { failMutation?: string } = {}): RawIpc {
     filters: filters.map((f, id) => ({ ...f, id })),
     pins: pins.map((p, id) => ({ ...p, id })),
     highlights: highlights.map((h, id) => ({ ...h, id })),
+    time_ranges: [],
     categories_enabled: ["app/db"],
   });
   return {
@@ -266,6 +267,7 @@ function sequenceStub(options: { failMutation?: string } = {}): SequenceStub {
       filters: [],
       pins: [],
       highlights: [],
+      time_ranges: [],
       categories_enabled: ["app/db"],
     }),
     getRowsCalls: () => getRowsCalls,
@@ -420,6 +422,7 @@ describe("selection across transitions (spec 2026-12-01-transition-frame)", () =
           ],
           filters: [],
           pins: [],
+          time_ranges: [],
           categories_enabled: ["app/db"],
           highlights: [],
         },
@@ -620,6 +623,7 @@ function categoryStub() {
       filters: [],
       pins: [],
       highlights: [],
+      time_ranges: [],
       categories_enabled: [...enabled].sort(),
     }),
     transitionFrame: async () => { throw new Error("not used in this test"); },
@@ -644,6 +648,7 @@ describe("transition console flow (spec 2026-12-01-transition-frame)", () => {
       levels: { level: string; enabled: boolean; count: number }[];
       filters: never[];
       pins: never[];
+      time_ranges: never[];
       categories_enabled: string[];
       highlights: never[];
     };
@@ -669,6 +674,7 @@ describe("transition console flow (spec 2026-12-01-transition-frame)", () => {
         ],
         filters: [],
         pins: [],
+        time_ranges: [],
         categories_enabled: ["app/db"],
         highlights: [],
       },
@@ -724,6 +730,7 @@ describe("transition console flow (spec 2026-12-01-transition-frame)", () => {
         ],
         filters: [],
         pins: [],
+        time_ranges: [],
         categories_enabled: ["app/db"],
         highlights: [],
       }),
@@ -1061,6 +1068,7 @@ function searchStub(): SearchStub {
       filters: [],
       pins: [],
       highlights: [],
+      time_ranges: [],
       categories_enabled: ["app/db"],
     }),
     transitionFrame: async () => { throw new Error("not used in this test"); },
@@ -1411,6 +1419,7 @@ function deferredSearchStub(): DeferredSearchStub {
       filters: [],
       pins: [],
       highlights: [],
+      time_ranges: [],
       categories_enabled: ["app/db"],
     }),
     transitionFrame: async () => { throw new Error("not used in this test"); },
@@ -1620,6 +1629,7 @@ function categoryBurstStub(): BurstStub {
       filters: [],
       pins: [],
       highlights: [],
+      time_ranges: [],
       categories_enabled: (["a", "b"] as const).filter((c) => applied[c]),
     }),
     transitionFrame: async () => { throw new Error("not used in this test"); },
@@ -1759,6 +1769,7 @@ describe("pin selection actions (q1f.1, §12)", () => {
           filters: [],
           pins: pins.map((p) => ({ ...p })),
           highlights: [],
+          time_ranges: [],
           categories_enabled: ["app/db"],
         };
       },
@@ -1992,6 +2003,7 @@ function loadStub(options: {
     filters: [],
     pins: [],
     highlights: [],
+    time_ranges: [],
     categories_enabled: [...fullWhitelist],
   });
   return {
@@ -2204,6 +2216,7 @@ describe("console command line (bead 7rf.1, §13/§13.1)", () => {
         highlights: lines.highlights.map((h, id) => ({
           ...h, id, enabled: true, color_index: 0, override_color: null,
         })),
+        time_ranges: [],
         categories_enabled: ["app/db"],
       }),
       transitionFrame: async () => { throw new Error("not used in this test"); },
@@ -2422,6 +2435,7 @@ describe("persistent command history (bead 7rf.2, §13.2)", () => {
         filters: filters.map((f, id) => ({ ...f, id })),
         pins: [],
         highlights: [],
+        time_ranges: [],
         categories_enabled: ["app/db"],
       }),
       transitionFrame: async () => { throw new Error("not used in this test"); },
@@ -2564,6 +2578,7 @@ describe("console command line live-round (bead 7rf.1, §13.1 branches + error l
         filters: filters.map((f, id) => ({ ...f, id, enabled: true })),
         pins: [],
         highlights: [],
+        time_ranges: [],
         categories_enabled: ["app/db"],
       }),
       transitionFrame: async () => { throw new Error("not used in this test"); },
@@ -2674,6 +2689,7 @@ describe("last open dir persistence (bead vk9.2, §2/§15)", () => {
         filters: [],
         pins: [],
         highlights: [],
+        time_ranges: [],
         categories_enabled: ["app/db"],
       }),
       transitionFrame: async () => { throw new Error("not used in this test"); },
@@ -2994,6 +3010,7 @@ describe("column-widths persistence (design 2026-11-25-column-resize)", () => {
         filters: [],
         pins: [],
         highlights: [],
+        time_ranges: [],
         categories_enabled: ["app/db"],
       }),
       transitionFrame: async () => { throw new Error("not used in this test"); },
