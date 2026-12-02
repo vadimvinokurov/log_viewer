@@ -14,6 +14,7 @@ use std::path::Path;
 
 use memmap2::Mmap;
 #[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 use memmap2::UncheckedAdvice;
 
 use crate::format::Format;
@@ -147,12 +148,15 @@ fn release_pages(mmap: &Mmap, from: usize, len: usize) {
     // c_int result (0 / -1) is dropped on purpose: see the fn docs.
     let _ = unsafe { libc::msync(ptr.add(aligned_from).cast::<u8>().cast_mut().cast(), end - aligned_from, libc::MS_KILLPAGES) };
   }
-  #[cfg(not(target_os = "macos"))]
+  #[cfg(all(unix, not(target_os = "macos")))]
   {
     // SAFETY: DontNeed is only conceptually a write; the range is inside the
     // mapping and no borrow of it exists across this call.
     let _ = unsafe { mmap.unchecked_advise_range(UncheckedAdvice::DontNeed, from, (end - from) + (from - aligned_from)) };
   }
+  // Windows has no madvise equivalent; the release stays a footprint-only
+  // step (never correctness, see the fn docs).
+  let _ = (mmap, aligned_from, end);
 }
 
 /// Exclusive release bound one release-granularity step below `offset`.
