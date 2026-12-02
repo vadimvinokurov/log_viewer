@@ -156,7 +156,7 @@ describe("cap immunity (log_viewer2-xe0)", () => {
     const bottom = setTopPx(initialScrollState(), max, GEOM_BIG);
     expect(bottom.topPx).toBe(max);
     // And the bottom rows sit inside the rendered window there.
-    const w = visibleWindow(bottom, GEOM_BIG, 0);
+    const w = visibleWindow(bottom.topPx, GEOM_BIG, 0);
     expect(w.first + w.count).toBe(GEOM_BIG.rowCount);
   });
 });
@@ -164,12 +164,12 @@ describe("cap immunity (log_viewer2-xe0)", () => {
 describe("thumbGeometry", () => {
   it("scales the thumb viewport/total and maps top through the track", () => {
     const total = maxScrollPx(GEOM_100) + GEOM_100.viewportPx;
-    const thumb = thumbGeometry(setTopPx(initialScrollState(), 0, GEOM_100), GEOM_100, 400);
+    const thumb = thumbGeometry(setTopPx(initialScrollState(), 0, GEOM_100).topPx, GEOM_100, 400);
     expect(thumb.hidden).toBe(false);
     expect(thumb.thumbPx).toBeCloseTo((GEOM_100.viewportPx / total) * 400, 6);
     expect(thumb.thumbTopPx).toBe(0);
     const half = thumbGeometry(
-      setTopPx(initialScrollState(), maxScrollPx(GEOM_100) / 2, GEOM_100),
+      setTopPx(initialScrollState(), maxScrollPx(GEOM_100) / 2, GEOM_100).topPx,
       GEOM_100,
       400,
     );
@@ -177,16 +177,20 @@ describe("thumbGeometry", () => {
   });
   it("never below the minimum thumb and hidden when the file fits", () => {
     // A 19M-row file: the proportional thumb is far under the 30px minimum.
-    const thumb = thumbGeometry(setTopPx(initialScrollState(), 0, GEOM_BIG), GEOM_BIG, 400);
+    const thumb = thumbGeometry(setTopPx(initialScrollState(), 0, GEOM_BIG).topPx, GEOM_BIG, 400);
     expect(thumb.thumbPx).toBe(MIN_THUMB_PX);
-    expect(thumbGeometry(initialScrollState(), { rowCount: 3, viewportPx: 600 }, 400).hidden).toBe(
+    expect(thumbGeometry(0, { rowCount: 3, viewportPx: 600 }, 400).hidden).toBe(
       true,
     );
   });
   it("inverse mapping: thumb-top to top keeps the drag 1:1", () => {
     const track = 400;
     const max = maxScrollPx(GEOM_100);
-    const thumb = thumbGeometry(setTopPx(initialScrollState(), max / 2, GEOM_100), GEOM_100, track);
+    const thumb = thumbGeometry(
+      setTopPx(initialScrollState(), max / 2, GEOM_100).topPx,
+      GEOM_100,
+      track,
+    );
     // Round trip: the thumb top at half the range maps back to half the range.
     expect(topFromThumbTop(GEOM_100, track, thumb.thumbTopPx)).toBeCloseTo(max / 2, 6);
     // The ends are exact.
@@ -196,7 +200,7 @@ describe("thumbGeometry", () => {
   it("click jump: a pointer position centers the thumb there", () => {
     const track = 400;
     const max = maxScrollPx(GEOM_100);
-    const thumbPx = thumbGeometry(setTopPx(initialScrollState(), 0, GEOM_100), GEOM_100, track).thumbPx;
+    const thumbPx = thumbGeometry(0, GEOM_100, track).thumbPx;
     // A pointer at the middle of the track puts the thumb's center there,
     // so the thumb top sits half a thumb above the pointer.
     const fromClick = topFromThumbTop(GEOM_100, track, track / 2 - thumbPx / 2);
@@ -205,21 +209,28 @@ describe("thumbGeometry", () => {
 });
 
 describe("visibleWindow", () => {
-  it("first is the overscanned top; the window covers viewport + 2*overscan", () => {
-    const w = visibleWindow(setTopPx(initialScrollState(), 419, GEOM_100), GEOM_100, 20);
+  it("first is the overscanned top; the window covers viewport + overscan", () => {
+    const w = visibleWindow(setTopPx(initialScrollState(), 419, GEOM_100).topPx, GEOM_100, 20);
     // first VisibleIndex = floor(419/18) = 23; the painted window starts
     // 20 rows above it (parity with the old virtualizer's items[0]).
     expect(w.first).toBe(Math.floor(419 / ROW_HEIGHT_PX) - 20);
-    expect(w.count).toBe(Math.ceil(600 / ROW_HEIGHT_PX) + 1 + 2 * 20);
-    expect(w.first + w.count).toBe(23 + Math.ceil(600 / ROW_HEIGHT_PX) + 20 + 1);
+    // Bottom overlaps through ceil((419+600)/18) = 57; count to 57 + 20.
+    expect(w.first + w.count).toBe(Math.ceil(1019 / ROW_HEIGHT_PX) + 20);
+  });
+  it("the top overscan clamps at row 0 (parity with the old window)", () => {
+    // viewport 90px (5 rows), top 0: exactly 5 + 150 rows painted, like the
+    // old virtualizer's items at scrollTop 0.
+    const w = visibleWindow(0, { rowCount: 1000, viewportPx: 90 }, 150);
+    expect(w.first).toBe(0);
+    expect(w.count).toBe(5 + 150);
   });
   it("at the top edge no overscan bleeds below row 0", () => {
-    const w = visibleWindow(initialScrollState(), { rowCount: 3, viewportPx: 600 }, 20);
+    const w = visibleWindow(0, { rowCount: 3, viewportPx: 600 }, 20);
     expect(w.first).toBe(0);
     expect(w.count).toBe(3);
   });
   it("an empty file renders nothing", () => {
-    const w = visibleWindow(initialScrollState(), { rowCount: 0, viewportPx: 600 }, 20);
+    const w = visibleWindow(0, { rowCount: 0, viewportPx: 600 }, 20);
     expect(w.first).toBe(0);
     expect(w.count).toBe(0);
   });

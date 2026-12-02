@@ -68,9 +68,11 @@ export function maxScrollPx(g: ScrollViewport): number {
 
 /** One row of content per ROW px: the 0-based index the first painted row
  *  shows at `topPx` (rows at +ROW slide under the header — the first row
- *  whose BOTTOM is below the content top edge is floor(top/ROW)). */
-export function firstVisibleIndex(s: ScrollState): number {
-  return Math.floor(Math.max(0, s.topPx) / ROW_HEIGHT_PX);
+ *  whose BOTTOM is below the content top edge is floor(top/ROW)). The
+ *  RENDERED topPx is the input (render purity: the window derives from the
+ *  committed px, not from a ref the momentum loop may have advanced). */
+export function firstVisibleIndex(topPx: number): number {
+  return Math.floor(Math.max(0, topPx) / ROW_HEIGHT_PX);
 }
 
 export function initialScrollState(): ScrollState {
@@ -134,18 +136,27 @@ export function applyTick(s: ScrollState, dtMs: number, g: ScrollViewport): Scro
 }
 
 /** The 0-based window of rows to paint: the first visible row plus overscan
- *  on both sides, clamped to the row count (an empty file paints nothing). */
+ *  on both sides (the top overscan clamps at row 0 — the old virtualizer's
+ *  behavior), clamped to the row count (an empty file paints nothing). The
+ *  bottom edge rounds DOWN at the content boundary: a row-aligned viewport
+ *  yields exactly the same window size the old virtualizer produced. */
 export function visibleWindow(
-  s: ScrollState,
+  topPx: number,
   g: ScrollViewport,
   overscan: number,
 ): { first: number; count: number } {
   if (g.rowCount <= 0) {
     return { first: 0, count: 0 };
   }
-  const first = Math.max(0, firstVisibleIndex(s) - overscan);
-  const visible = Math.ceil(g.viewportPx / ROW_HEIGHT_PX) + 1;
-  const count = Math.min(g.rowCount - first, visible + 2 * overscan);
+  const clampedTop = Math.max(0, topPx);
+  const firstVisible = firstVisibleIndex(clampedTop);
+  const first = Math.max(0, firstVisible - overscan);
+  // Exclusive end of the VISIBLE window: rows overlap [top, top+vh), so the
+  // last visible row index is ceil((top+vh)/ROW)−1 — on a row-aligned
+  // viewport this equals the exact boundary (the old virtualizer's window
+  // size at scrollTop 0).
+  const endExcl = Math.ceil((clampedTop + g.viewportPx) / ROW_HEIGHT_PX);
+  const count = Math.min(g.rowCount - first, endExcl - first + overscan);
   return { first, count: Math.max(0, count) };
 }
 
@@ -163,7 +174,7 @@ export interface ThumbGeometry {
 /** Scrollbar geometry for one track height (pure; the component only maps
  *  pointer events through the inverse below). */
 export function thumbGeometry(
-  s: ScrollState,
+  topPx: number,
   g: ScrollViewport,
   trackPx: number,
 ): ThumbGeometry {
@@ -178,7 +189,7 @@ export function thumbGeometry(
   // stays 1:1: full track traversal == full range traversal.
   return {
     trackPx,
-    thumbTopPx: (s.topPx / max) * (trackPx - thumbPx),
+    thumbTopPx: (topPx / max) * (trackPx - thumbPx),
     thumbPx,
     hidden: false,
   };

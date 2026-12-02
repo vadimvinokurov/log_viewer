@@ -14,6 +14,10 @@ import { DEFAULT_COLUMN_WIDTHS } from "./columnWidths";
 import { LogTable, type LogTableHandle } from "./LogTable.tsx";
 import { EMPTY_SELECTION } from "./selection";
 import type { SelectionState } from "./selection";
+import {
+  MIN_THUMB_PX,
+  topFromThumbTop,
+} from "./scrollState";
 import type { TransitionFrame, TransitionFrameState } from "./state";
 
 // ---------------------------------------------------------------------------
@@ -557,6 +561,7 @@ describe("transition frame installs", () => {
     container: HTMLElement;
     ref: React.RefObject<LogTableHandle | null>;
     rerender: (patch: TablePropsPatch) => void;
+    scroll: HTMLElement;
   }> {
     const mount = mountTable({
       rowCount: SEQ_A.length,
@@ -565,25 +570,20 @@ describe("transition frame installs", () => {
     await act(async () => {
       resolveRequest(firstRequest(), SEQ_A.map(aRawRow));
     });
+    // log_viewer2-xe0: the scroll offset lives in the JS state — the old
+    // jsdom dance (a native scrollTop write + a synthetic scroll event to
+    // make the virtualizer recompute) is a handle.scrollTop call, and the
+    // repaint is reactive.
+    await act(async () => {
+      mount.ref.current?.scrollTop(SC0);
+      ResizeObserverStub.notifyAll();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
     const scroll = mount.container.querySelector(".table-scroll");
     if (!(scroll instanceof HTMLElement)) {
       throw new Error("harness: .table-scroll not found");
     }
-    await act(async () => {
-      scroll.scrollTop = SC0;
-      scroll.dispatchEvent(new Event("scroll"));
-      ResizeObserverStub.notifyAll();
-      await new Promise((resolve) => setTimeout(resolve, 0));
-    });
-    return mount;
-  }
-
-  function findScroll(container: HTMLElement): HTMLElement {
-    const scroll = container.querySelector(".table-scroll");
-    if (!(scroll instanceof HTMLElement)) {
-      throw new Error("harness: .table-scroll not found");
-    }
-    return scroll;
+    return { ...mount, scroll };
   }
 
   function band(container: HTMLElement): { top: number; line: string } | null {
@@ -608,7 +608,7 @@ describe("transition frame installs", () => {
   }
 
   it("install_swaps_rows_scroll_selection_one_commit", async () => {
-    const { container, ref, rerender } = await mountPivot();
+    const { container, ref, rerender, scroll } = await mountPivot();
     await ref.current?.transitionCapture();
     rerender({
       rowCount: SEQ_B.length,
@@ -619,12 +619,14 @@ describe("transition frame installs", () => {
     // No single-row probes: the install is self-contained (planner chunk
     // refetches of the visible range are legit, idempotent same-epoch).
     expect(h.requests.filter((r) => r.limit === 1).length).toBe(0);
-    // The pivoted geometry landed in the SAME commit: exact px scrollTop...
-    const scroll = findScroll(container);
-    expect(scroll.scrollTop).toBe(PIVOT_B_INDEX * 18 - OFF_PX);
-    // ...the band on the pivot's line at its new index...
+    // The pivoted geometry landed in the SAME commit: exact px offset in
+    // the JS scroll state (log_viewer2-xe0 — the DOM scrollTop stays 0)...
+    const top = ref.current?.viewport()?.scrollTop;
+    expect(top).toBe(PIVOT_B_INDEX * 18 - OFF_PX);
+    // ...the band ON-SCREEN at the pivot's line (the transform carries the
+    // screen position: content px minus the JS offset)...
     expect(band(container)).toEqual({
-      top: PIVOT_B_INDEX * 18 + 18,
+      top: PIVOT_B_INDEX * 18 + 18 - (top ?? 0),
       line: String(PIVOT_LINE),
     });
     // ...and the viewport anchor reporting the frame's anchor.
@@ -632,20 +634,19 @@ describe("transition frame installs", () => {
       index: PIVOT_B_INDEX,
       line: PIVOT_LINE,
     });
-    // jsdom does not fire scroll events for a programmatic write; after the
-    // (webview-automatic) scroll notification the painted slice is exactly
-    // the virtual range over the frame's rows.
+    // The painted slice follows the JS state reactively now: exactly the
+    // virtual range over the frame's rows.
     await act(async () => {
-      scroll.dispatchEvent(new Event("scroll"));
       ResizeObserverStub.notifyAll();
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
-    const [from, to] = paintRange(scroll.scrollTop, SEQ_B.length);
+    const [from, to] = paintRange(top ?? 0, SEQ_B.length);
     expect(cellLines(container)).toEqual(SEQ_B.slice(from, to).map(String));
+    void scroll;
   });
 
   it("install_uses_captured_px_not_rounded_rows", async () => {
-    const { container, rerender, ref } = await mountPivot();
+    const { rerender, ref } = await mountPivot();
     await ref.current?.transitionCapture();
     rerender({
       rowCount: SEQ_B.length,
@@ -654,12 +655,11 @@ describe("transition frame installs", () => {
     });
     // 27px capture: Math.round(27/18) = 2 rows = 36px on the wire — the
     // install must use the exact px (a rows-based scroll drifts 9px).
-    expect(findScroll(container).scrollTop).toBe(PIVOT_B_INDEX * 18 - 27);
-    void ref;
+    expect(ref.current?.viewport()?.scrollTop).toBe(PIVOT_B_INDEX * 18 - 27);
   });
 
   it("install_bottom_anchor_past_end", async () => {
-    const { container, rerender } = await mountPivot();
+    const { container, rerender, ref } = await mountPivot();
     const windowStart = SEQ_B.length - (VIEWPORT_ROWS + 150);
     rerender({
       rowCount: SEQ_B.length,
@@ -667,12 +667,10 @@ describe("transition frame installs", () => {
       selection: { selected: [], anchor: null },
       transition: frameState(2, SEQ_B, windowStart, null),
     });
-    const scroll = findScroll(container);
-    // null anchor: bottom-aligned — scrollTop at the clamped maximum.
+    // null anchor: bottom-aligned — the JS offset at the clamped maximum.
     const max = SEQ_B.length * 18 + 18 - VIEWPORT_ROWS * 18;
-    expect(scroll.scrollTop).toBe(max);
+    expect(ref.current?.viewport()?.scrollTop).toBe(max);
     await act(async () => {
-      scroll.dispatchEvent(new Event("scroll"));
       ResizeObserverStub.notifyAll();
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
@@ -683,7 +681,7 @@ describe("transition frame installs", () => {
   });
 
   it("stale_epoch_never_painted", async () => {
-    const { container, rerender } = await mountPivot();
+    const { container, rerender, ref } = await mountPivot();
     // A fallback epoch first: streaming chunks land foreign rows at the
     // old indexes (the long-lived souce of the 2026-12-01 mixed frames).
     rerender({ rowCount: SEQ_B.length, visibilityEpoch: 2 });
@@ -701,27 +699,27 @@ describe("transition frame installs", () => {
       selection: { selected: [PIVOT_B_INDEX], anchor: PIVOT_B_INDEX },
       transition: frameState(3, SEQ_B, 0, PIVOT_B_INDEX),
     });
-    const scroll = findScroll(container);
     await act(async () => {
-      scroll.dispatchEvent(new Event("scroll"));
       ResizeObserverStub.notifyAll();
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
-    const [from, to] = paintRange(scroll.scrollTop, SEQ_B.length);
+    const [from, to] = paintRange(
+      ref.current?.viewport()?.scrollTop ?? 0,
+      SEQ_B.length,
+    );
     // No 4000-line can survive at an in-window index.
     expect(cellLines(container)).toEqual(SEQ_B.slice(from, to).map(String));
   });
 
   it("fallback_epoch_refills_in_place", async () => {
-    const { container, rerender } = await mountPivot();
-    const scroll = findScroll(container);
-    const sc = scroll.scrollTop;
+    const { container, rerender, ref } = await mountPivot();
+    const sc = ref.current?.viewport()?.scrollTop ?? 0;
     rerender({ rowCount: SEQ_A.length, visibilityEpoch: 2 });
     await act(async () => {
       await settleAll((index) => index + 2);
     });
-    // No frame: scrollTop untouched, streaming refill only.
-    expect(scroll.scrollTop).toBe(sc);
+    // No frame: the JS offset untouched, streaming refill only.
+    expect(ref.current?.viewport()?.scrollTop).toBe(sc);
     const [from, to] = paintRange(sc, SEQ_A.length);
     expect(cellLines(container)).toEqual(
       Array.from({ length: to - from }, (_, i) => String(from + i + 2)),
@@ -747,7 +745,7 @@ describe("transition frame installs", () => {
   });
 
   it("band_lands_on_frame_selection_wherever_the_pivot_is", async () => {
-    const { container, rerender } = await mountPivot();
+    const { container, rerender, ref } = await mountPivot();
     const index = 80; // inside the window at 60
     rerender({
       rowCount: SEQ_B.length,
@@ -755,20 +753,160 @@ describe("transition frame installs", () => {
       selection: { selected: [index], anchor: index },
       transition: frameState(2, SEQ_B, 60, index, [index]),
     });
-    // jsdom needs the (webview-automatic) scroll notification for the
-    // programmatic scrollTop write before the row is re-ranged into view.
-    const scroll = findScroll(container);
-    await act(async () => {
-      scroll.dispatchEvent(new Event("scroll"));
-      ResizeObserverStub.notifyAll();
-      await new Promise((resolve) => setTimeout(resolve, 0));
-    });
+    // No transitionCapture ran in this test: the install has no captured px
+    // and lands the anchor row flush with the viewport top (top=index*18);
+    // the band's transform is the ON-SCREEN position (content px minus the
+    // JS offset — log_viewer2-xe0).
+    const top = ref.current?.viewport()?.scrollTop ?? 0;
+    expect(top).toBe(index * 18);
     // Index <-> SEQ_B is absolute: the frame's rows carry the sequence's
     // rows for indexes [windowStart..], so index 80 = SEQ_B[80], not
     // SEQ_B[80 - 60].
     expect(band(container)).toEqual({
-      top: index * 18 + 18,
+      top: index * 18 + 18 - top,
       line: String(SEQ_B[index]),
     });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// JS-owned scroll behaviors (log_viewer2-xe0): the wheel integration, the
+// custom full-file scrollbar and the keyboard paths — driven through the
+// same events the real app receives, asserted through the viewport text RPC
+// (never the DOM engine).
+// ---------------------------------------------------------------------------
+
+
+// ---------------------------------------------------------------------------
+// JS-owned scroll behaviors (log_viewer2-xe0): the wheel integration, the
+// custom full-file scrollbar and the keyboard paths — driven through the
+// same events the real app receives, asserted through the viewport text RPC
+// (never the DOM engine).
+// ---------------------------------------------------------------------------
+
+describe("JS-owned scroll behaviors (log_viewer2-xe0)", () => {
+  async function mountLoaded(rowCount = CHUNK_ROWS) {
+    const mounted = mountTable({ rowCount });
+    await act(async () => {
+      resolveRequest(firstRequest(), chunkOf(1, Math.min(rowCount, 1000)));
+    });
+    return mounted;
+  }
+
+  it("wheel integrates 1:1 and both paths share the ONE handler", async () => {
+    const { container, ref } = await mountLoaded();
+    const handle = ref.current;
+    if (!handle) {
+      throw new Error("harness: no LogTable handle");
+    }
+    const scroll = container.querySelector(".table-scroll");
+    if (!(scroll instanceof HTMLElement)) {
+      throw new Error("harness: .table-scroll not found");
+    }
+    // The native path: a real-shaped WheelEvent on the scroller (deltaY > 0
+    // scrolls down, the native wheel's sign convention).
+    await act(async () => {
+      scroll.dispatchEvent(new WheelEvent("wheel", { deltaY: 120, deltaMode: 0 }));
+    });
+    expect(handle.viewport()?.scrollTop).toBe(120);
+    // The headless path: the SAME handler through the handle — identical
+    // integration (one handler behind both paths, rule 6 text RPC).
+    await act(async () => {
+      handle.wheel(120);
+    });
+    expect(handle.viewport()?.scrollTop).toBe(240);
+    // And a wheel up at the clamped range edge stays put.
+    await act(async () => {
+      handle.scrollTop(0);
+      handle.wheel(-120);
+    });
+    expect(handle.viewport()?.scrollTop).toBe(0);
+  });
+
+  it("a 2M-row file scrolls its whole range past the WebKit 2^25 px cap", async () => {
+    const { container, ref } = await mountLoaded(2_000_000);
+    const handle = ref.current;
+    if (!handle) {
+      throw new Error("harness: no LogTable handle");
+    }
+    await act(async () => {
+      handle.scrollToFraction(1);
+    });
+    const max = 2_000_000 * 18 + 18 - VIEWPORT_ROWS * 18;
+    expect(max).toBeGreaterThan(2 ** 25); // the old native clamp
+    // The end of the file is reachable and, once the end chunks resolve,
+    // the painted window carries the file's last rows.
+    expect(handle.viewport()?.scrollTop).toBe(max);
+    await act(async () => {
+      await settleAll((index) => index + 1);
+    });
+    const lines = cellLines(container).filter((t) => t !== "");
+    expect(lines[lines.length - 1]).toBe("2000000");
+  });
+
+  it("scrollbar thumb drag maps 1:1; a track click jumps there", async () => {
+    const { container, ref } = await mountLoaded();
+    const handle = ref.current;
+    if (!handle) {
+      throw new Error("harness: no LogTable handle");
+    }
+    const sb = container.querySelector(".table-scrollbar");
+    if (!(sb instanceof HTMLElement)) {
+      throw new Error("harness: .table-scrollbar not rendered");
+    }
+    // A 900px track over the 90px stubbed viewport (the handler reads the
+    // rect at interaction time — jsdom gives no layout).
+    Object.defineProperty(sb, "getBoundingClientRect", {
+      configurable: true,
+      value: () => ({
+        top: 0, height: 900, bottom: 900, left: 0, right: 14, x: 0,
+        y: 0, width: 14, toJSON: () => ({}),
+      }),
+    });
+    const expected = (thumbTop: number): number =>
+      topFromThumbTop({ rowCount: CHUNK_ROWS, viewportPx: VIEWPORT_ROWS * 18 }, 900, thumbTop);
+    // Drag: press the thumb (it sits at thumbTop 0), move down 435 track-px,
+    // release — the offset follows the thumb 1:1.
+    await act(async () => {
+      sb.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, clientY: 15 }));
+    });
+    expect(handle.viewport()?.scrollTop).toBe(0); // on-thumb press = no jump
+    await act(async () => {
+      window.dispatchEvent(new MouseEvent("mousemove", { clientY: 450 }));
+      window.dispatchEvent(new MouseEvent("mouseup", {}));
+    });
+    expect(handle.viewport()?.scrollTop).toBeCloseTo(expected(435), 6);
+    // Track click (a press below the thumb) jumps the thumb center there.
+    await act(async () => {
+      sb.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, clientY: 675 }));
+    });
+    expect(handle.viewport()?.scrollTop).toBe(expected(675 - MIN_THUMB_PX / 2));
+    await act(async () => {
+      window.dispatchEvent(new MouseEvent("mouseup", {}));
+    });
+  });
+
+  it("keyboard steps: arrows 40px, pages the viewport, Home/End the edges", async () => {
+    const { ref } = await mountLoaded();
+    const handle = ref.current;
+    if (!handle) {
+      throw new Error("harness: no LogTable handle");
+    }
+    const key = (k: string) =>
+      act(async () => {
+        window.dispatchEvent(new KeyboardEvent("keydown", { key: k }));
+      });
+    await key("ArrowDown");
+    expect(handle.viewport()?.scrollTop).toBe(40);
+    await key("ArrowUp");
+    expect(handle.viewport()?.scrollTop).toBe(0);
+    await key("PageDown");
+    expect(handle.viewport()?.scrollTop).toBe(VIEWPORT_ROWS * 18 - 18);
+    await key("End");
+    expect(handle.viewport()?.scrollTop).toBe(
+      CHUNK_ROWS * 18 + 18 - VIEWPORT_ROWS * 18,
+    );
+    await key("Home");
+    expect(handle.viewport()?.scrollTop).toBe(0);
   });
 });

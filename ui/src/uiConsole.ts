@@ -218,6 +218,10 @@ const parentDir = (path: string): string => {
 
 export interface TableHandle {
   scrollToRow(lineNo: number): void;
+  /** Wheel integration (log_viewer2-xe0): the interaction feeds the table's
+   *  shared scroll handler — the RPC path calls exactly what the wheel
+   *  event calls. px (deltaMode 0), optional ts for the momentum estimate. */
+  wheel(deltaY: number, ts?: number): void;
   /** Builds the copy text for the selection (loading uncached rows),
    * writes it to the clipboard and returns it for assertions. */
   copy(mode: CopyMode): Promise<string>;
@@ -508,6 +512,13 @@ export class UiConsole {
   /** Viewport state through the table handle (§4 text RPC, qt7.3). */
   viewport = (): ViewportInfo | null => {
     return this.table ? this.table.viewport() : null;
+  };
+
+  /** Wheel integration through the table's SHARED handler (log_viewer2-xe0,
+   *  one handler behind both paths): the synthetic/headless path calls
+   *  exactly what the native wheel listener calls. */
+  wheel = (deltaY: number, ts?: number): void => {
+    this.table?.wheel(deltaY, ts);
   };
 
   /** §4 row-selection transitions (the reducer holds the transitions). */

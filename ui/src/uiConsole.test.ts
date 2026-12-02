@@ -346,6 +346,7 @@ describe("selection across transitions (spec 2026-12-01-transition-frame)", () =
   ): TableHandle {
     return {
       scrollToRow: () => {},
+      wheel: () => {},
       copy: async () => "",
       viewport: () => null,
       transitionCapture: async () => ({
@@ -448,6 +449,44 @@ describe("viewport text RPC (§4, qt7.3)", () => {
     }
   });
 
+  it("wheel routes to the table's shared handler (log_viewer2-xe0)", async () => {
+    const { console_ } = await freshConsole(sequenceStub());
+    const wheels: Array<{ deltaY: number; ts?: number }> = [];
+    console_.setTableHandle({
+      scrollToRow: () => {},
+      wheel: (deltaY, ts) => wheels.push({ deltaY, ts }),
+      copy: async () => "",
+      viewport: () => null,
+      transitionCapture: async () => null,
+    });
+    console_.wheel(-120, 42);
+    expect(wheels).toEqual([{ deltaY: -120, ts: 42 }]);
+    // Without a table the call is a no-op (same as viewport's null rule).
+    console_.setTableHandle(null);
+    expect(() => console_.wheel(-120)).not.toThrow();
+    // The headless mirror coerces the untyped boundary (rule 6 typing).
+    // installHeadlessConsole must come from the SAME module register the
+    // fresh console_ came from (a static import binds the stale singleton).
+    const headlessMod = await import("./headless");
+    const reset = headlessMod.installHeadlessConsole();
+    try {
+      const headless = (window as unknown as Record<string, unknown>)
+        .__headless as { wheel: (dy?: unknown, ts?: unknown) => void } | undefined;
+      console_.setTableHandle({
+        scrollToRow: () => {},
+        wheel: (deltaY, ts) => wheels.push({ deltaY, ts }),
+        copy: async () => "",
+        viewport: () => null,
+        transitionCapture: async () => null,
+      });
+      headless?.wheel(-60, 7);
+      expect(wheels.at(-1)).toEqual({ deltaY: -60, ts: 7 });
+      headless?.wheel("junk"); // untyped garbage: coerces to 0, never null
+      expect(wheels.at(-1)).toEqual({ deltaY: 0, ts: 0 });
+    } finally {
+      reset();
+    }
+  });
   it("mirrors the panel actions on window.__headless (rhl.2)", async () => {
     const reset = installHeadlessConsole();
     try {
@@ -651,6 +690,7 @@ describe("transition console flow (spec 2026-12-01-transition-frame)", () => {
   function fakeTable(capture: unknown, log: string[]): TableHandle {
     return {
       scrollToRow: () => {},
+      wheel: () => {},
       copy: async () => "",
       viewport: () => null,
       transitionCapture: async () => {

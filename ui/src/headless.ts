@@ -21,6 +21,11 @@ export function installHeadlessConsole(): () => void {
     /** §4 viewport state incl. the anchor (qt7.3): scrollTop, scrollLeft,
      *  anchor {index, line} and its captured offset; null without a table. */
     viewport: () => console_.viewport(),
+    /** §4 wheel integration (log_viewer2-xe0): deltaY px (deltaMode 0,
+     *  positive = scroll down), optional ts — routes to the table's shared
+     *  scroll handler. Untyped boundary: non-number deltaY coerces to 0. */
+    wheel: (deltaY?: unknown, ts?: unknown) =>
+      console_.wheel(typeof deltaY === "number" ? deltaY : 0, typeof ts === "number" ? ts : 0),
     /** §4 row selection: kind = click | toggle | range (from modifiers). */
     select: (index: number, kind: "click" | "toggle" | "range") =>
       console_.selectRow(index, kind),

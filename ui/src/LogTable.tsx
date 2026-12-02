@@ -8,7 +8,6 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   ChunkPlanner,
   type RowDto,
@@ -31,6 +30,19 @@ import {
   type ViewportInfo,
 } from "./viewportAnchoring";
 import {
+  applyTick,
+  applyWheel,
+  firstVisibleIndex,
+  initialScrollState,
+  maxScrollPx,
+  setTopPx,
+  thumbGeometry,
+  topFromThumbTop,
+  visibleWindow,
+  type ScrollState,
+  type ScrollViewport,
+} from "./scrollState";
+import {
   columnGridTemplate,
   columnTotal,
   effectiveWidths,
@@ -49,6 +61,17 @@ const TRANSITION_OVERSCAN_ROWS = 150;
 export interface LogTableHandle {
   /** Scroll so that the 1-based line number is centered in the viewport. */
   scrollToRow(lineNo: number): void;
+  /** Wheel integration (log_viewer2-xe0): ONE handler behind both paths —
+   *  the native wheel listener and this headless action share wheelAction.
+   *  deltaY in px (deltaMode 0), optional ts for the momentum estimate. */
+  wheel(deltaY: number, ts?: number): void;
+  /** Thumb-drag equivalent for the headless harness: jump to the fraction
+   *  of the full scroll range (0 = top, 1 = file end). */
+  scrollToFraction(fraction: number): void;
+  /** Direct px write (the headless equivalent of the old programmatic
+   *  native scrollTop write): clamps, kills the momentum. Tests and the
+   *  RPC harness drive scrolling through this + viewport(). */
+  scrollTop(px: number): void;
   /** Copy the selection (raw lines or Message column, §4); resolves to
    * the text that was put on the clipboard. */
   copy(mode: CopyMode): Promise<string>;
@@ -148,18 +171,93 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
   // no menu; selection is non-empty when the menu fires its commands).
   const [menuPos, setMenuPos] = useState<{ x: number; y: number } | null>(null);
 
-  const virtualizer = useVirtualizer({
-    count: rowCount,
-    getScrollElement: () => scrollRef.current,
-    estimateSize: () => ROW_HEIGHT_PX,
-    // Wide overscan (owner 2026-12-01: visible blank bands while scrubbing
-    // the scrollbar): pre-lay ~2.7KB px of rows on each side so the item
-    // window outpaces a fast drag. 150 is the sweet spot: the per-frame
-    // diff over the mounted rows stays small, while larger values would
-    // add per-frame cost (and thus layout lag) without more coverage —
-    // a scrollbar jump is a teleport no overscan covers.
-    overscan: 150,
-  });
+  // --- JS-owned scroll state (log_viewer2-xe0) ----------------------------
+  // WKWebView clamps a native scrollTop to ~2^25 px (~1.86M rows at 18px),
+  // so the scroll offset left the DOM engine entirely (the Monaco pattern):
+  // scrollState.ts holds a deterministic (topPx, velocity) record; the
+  // scroller below has no overflow range, rows paint from the rendered
+  // `topPx` and input events (wheel/keyboard/scrollbar) mutate the record.
+  // The px axis is the same one native scrollTop occupied ("px from the
+  // content top"), so every anchorScrollTop call site here keeps its exact
+  // §4/§8 math. The wide-overscan decision (owner 2026-12-01: blank bands
+  // while scrubbing, 150 rows ≈ 2.7KB px on each side) carries over as the
+  // painted window's overscan.
+  const scrollRefState = useRef<ScrollState>(initialScrollState());
+  const [topPx, setTopRender] = useState(0);
+  // The viewport height mirrors the width below (the §4 geometry input).
+  const [vh, setVh] = useState(0);
+  const geomRef = useRef<ScrollViewport>({ rowCount, viewportPx: 0 });
+  // Render-pure geometry: the painted window derives from THIS object (the
+  // committed rowCount/vh), the ref above serves the event handlers.
+  const geom: ScrollViewport = { rowCount, viewportPx: vh };
+  useLayoutEffect(() => {
+    geomRef.current = geom;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [rowCount, vh]);
+  /** Every transition routes here: swap the live record and, when the px
+   *  moved, schedule the render (setState bails on an identical px). */
+  const applyScroll = (next: ScrollState) => {
+    scrollRefState.current = next;
+    setTopRender(next.topPx);
+  };
+  // The momentum rAF loop: one loop per glide; `frameRef`'s 0 sentinel makes
+  // the first frame measure-only (a dt of 0 is meaningful in the closed
+  // form, so it must not tick).
+  const rafRef = useRef<number | null>(null);
+  const frameRef = useRef(0);
+  const stopMomentum = () => {
+    if (rafRef.current !== null) {
+      cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+      frameRef.current = 0;
+    }
+  };
+  const startMomentum = () => {
+    if (rafRef.current !== null) {
+      return;
+    }
+    const step = (ts: number) => {
+      rafRef.current = null;
+      const prev = frameRef.current;
+      frameRef.current = ts;
+      if (prev === 0) {
+        rafRef.current = requestAnimationFrame(step);
+        return;
+      }
+      const next = applyTick(scrollRefState.current, ts - prev, geomRef.current);
+      applyScroll(next);
+      if (next.animating) {
+        rafRef.current = requestAnimationFrame(step);
+      } else {
+        frameRef.current = 0;
+      }
+    };
+    rafRef.current = requestAnimationFrame(step);
+  };
+  // Unmount: the loop must not tick a dead component.
+  useEffect(() => stopMomentum, []);
+  /** Direct positioning (installs, §8 jumps, thumb drags, keyboard): clamps
+   *  and kills the glide — a direct gesture never inherits momentum. */
+  const jumpToPx = (px: number) => {
+    stopMomentum();
+    applyScroll(setTopPx(scrollRefState.current, px, geomRef.current));
+  };
+  /** The wheel transition (ONE handler behind both paths, rule 6 text RPC:
+   *  the native wheel listener and the headless wheel action go here). */
+  const wheelAction = (deltaY: number, deltaMode: number, tsMs: number) => {
+    stopMomentum(); // a new event re-seeds the glide from the freshest estimate
+    const next = applyWheel(
+      scrollRefState.current,
+      deltaY,
+      deltaMode,
+      tsMs,
+      geomRef.current,
+    );
+    applyScroll(next);
+    if (next.animating) {
+      startMomentum();
+    }
+  };
 
   // Viewport width for the effective column widths (design
   // 2026-11-25-column-resize): a ResizeObserver keeps it live — window
@@ -171,7 +269,11 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
       return;
     }
     setVw(el.clientWidth);
-    const ro = new ResizeObserver(() => setVw(el.clientWidth));
+    setVh(el.clientHeight);
+    const ro = new ResizeObserver(() => {
+      setVw(el.clientWidth);
+      setVh(el.clientHeight);
+    });
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
@@ -217,9 +319,7 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
     inFlightRef.current = false;
     setMenuPos(null);
     // A new file starts at the top and has no usable anchor (§2/§4).
-    if (scrollRef.current && scrollRef.current.scrollTop !== 0) {
-      scrollRef.current.scrollTop = 0;
-    }
+    jumpToPx(0);
     // rowCount changes together with fileEpoch (the load carries the new
     // line count); the epoch alone is the intended trigger.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -277,11 +377,15 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
         ? { index: win.anchorIndex, line: anchorLine }
         : null;
     if (viewport) {
-      viewport.scrollTop = anchorScrollTop(
-        win.anchorIndex,
-        { line: anchorLine ?? 0, offsetPx: capturePx ?? 0 },
-        rowCount,
-        viewport.clientHeight,
+      // The same anchorScrollTop px math (§4) — written into the JS scroll
+      // state instead of a native scrollTop (log_viewer2-xe0).
+      jumpToPx(
+        anchorScrollTop(
+          win.anchorIndex,
+          { line: anchorLine ?? 0, offsetPx: capturePx ?? 0 },
+          rowCount,
+          viewport.clientHeight,
+        ),
       );
     }
     // The slice is paired with the epoch by the reducer (one commit);
@@ -312,8 +416,9 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
     return text;
   };
 
-  // Visual items of the current layout pass (also the fetch effect's input).
-  const virtualItems = virtualizer.getVirtualItems();
+  // Visual items of the current layout pass (also the fetch effect's input):
+  // the painted window derives from the rendered topPx (log_viewer2-xe0).
+  const win = visibleWindow(topPx, geom, TRANSITION_OVERSCAN_ROWS);
   // Painted maps are the LIVE maps now: the install effect replaces them
   // wholesale on the transition commit (spec 2026-12-01-transition-frame),
   // so no entry of a past epoch can paint at an in-window index.
@@ -399,12 +504,15 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
           return;
         }
         // Identical px math to the pre-anchoring helper: index*ROW - h/2,
-        // clamped by the anchoring formula; scrollTop only (§4).
-        viewport.scrollTop = anchorScrollTop(
-          index,
-          { line: lineNo, offsetPx: half },
-          rowCount,
-          viewport.clientHeight,
+        // clamped by the anchoring formula; written into the JS scroll
+        // state (§4, log_viewer2-xe0).
+        jumpToPx(
+          anchorScrollTop(
+            index,
+            { line: lineNo, offsetPx: half },
+            rowCount,
+            viewport.clientHeight,
+          ),
         );
       })();
     },
@@ -417,12 +525,15 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
       return null;
     }
     // The installed frame's anchor: the backend resolved it (§4 text RPC).
+    // scrollTop is the JS scroll state's px (same axis the native scrollTop
+    // occupied — log_viewer2-xe0).
     const live = appliedAnchorRef.current;
+    const top = scrollRefState.current.topPx;
     return {
-      scrollTop: viewport.scrollTop,
+      scrollTop: top,
       scrollLeft: viewport.scrollLeft,
       anchor: live ? { ...live } : null,
-      anchorOffsetPx: live ? live.index * ROW_HEIGHT_PX - viewport.scrollTop : 0,
+      anchorOffsetPx: live ? live.index * ROW_HEIGHT_PX - top : 0,
     };
   }, []);
 
@@ -437,16 +548,12 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
     if (!viewport) {
       return null;
     }
-    const items = virtualizer.getVirtualItems();
+    const top = scrollRefState.current.topPx;
     const viewportRows = Math.ceil(viewport.clientHeight / ROW_HEIGHT_PX);
-    // The first VISIBLE row — items[0] is the 150-overscan item when the
-    // view is scrolled, and anchoring it degraded every scrolled pivot-less
-    // toggle to a null capture (final review C1). Bottom below the top edge
-    // = on-screen.
-    const firstVisible =
-      items.find(
-        (vi) => vi.index * ROW_HEIGHT_PX + ROW_HEIGHT_PX > viewport.scrollTop,
-      ) ?? items[0];
+    // The first VISIBLE row (§4): its bottom edge is the first below the
+    // content top — floor(top/ROW) (the old virtualizer .find returned the
+    // same index). Bottom below the top edge = on-screen.
+    const firstVisible = firstVisibleIndex(top);
     const probe = async (index: number, px: number) => {
       const line =
         ChunkPlanner.currentStamped(
@@ -461,17 +568,17 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
       const offsetRows = Math.round(px / ROW_HEIGHT_PX);
       return { line, offsetRows: offsetRows === 0 ? 0 : offsetRows };
     };
-    if (!items.length) {
+    if (rowCount === 0) {
       return { first: null, pivot: null, viewportRows, overscanRows: TRANSITION_OVERSCAN_ROWS, selectedLines: [] };
     }
-    const firstPx = firstVisible.index * ROW_HEIGHT_PX - viewport.scrollTop;
-    const first = await probe(firstVisible.index, firstPx);
+    const firstPx = firstVisible * ROW_HEIGHT_PX - top;
+    const first = await probe(firstVisible, firstPx);
     // Pivot: the selection anchor's row, only while it is painted on screen
     // (the backend repeats the same on-screen test) — uncached anchors probe.
     let pivot: TransitionCapture["pivot"] = null;
     const anchor = selection.anchor;
     if (anchor !== null) {
-      const pivotPx = anchor * ROW_HEIGHT_PX - viewport.scrollTop;
+      const pivotPx = anchor * ROW_HEIGHT_PX - top;
       if (pivotPx > -ROW_HEIGHT_PX && pivotPx < viewport.clientHeight) {
         const facts = await probe(anchor, pivotPx);
         if (facts.line !== null) {
@@ -481,14 +588,14 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
     }
     const selectedLines: number[] = [];
     for (const index of [...selection.selected].sort((a, b) => a - b)) {
-      const facts = await probe(index, index * ROW_HEIGHT_PX - viewport.scrollTop);
+      const facts = await probe(index, index * ROW_HEIGHT_PX - top);
       if (facts.line !== null) {
         selectedLines.push(facts.line);
       }
     }
     capturePxRef.current = {
       first: firstPx,
-      pivot: pivot === null || anchor === null ? null : anchor * ROW_HEIGHT_PX - viewport.scrollTop,
+      pivot: pivot === null || anchor === null ? null : anchor * ROW_HEIGHT_PX - top,
     };
     return {
       first: first.line === null ? null : { line: first.line, offsetRows: first.offsetRows },
@@ -497,15 +604,21 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
       overscanRows: TRANSITION_OVERSCAN_ROWS,
       selectedLines,
     };
-    // Render-scope reads: virtualizer, selection, lineAt (stable), epochs/rows
-    // via refs. The capture re-reads everything live at call time.
+    // Render-scope reads: topPx (JS scroll state), selection, lineAt
+    // (stable), epochs/rows via refs. The capture re-reads everything live
+    // at call time.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selection, virtualizer, lineAt]);
+  }, [selection, lineAt]);
 
   useImperativeHandle(
     ref,
     () => ({
       scrollToRow,
+      wheel: (deltaY: number, ts?: number) =>
+        wheelAction(deltaY, 0, ts ?? 0),
+      scrollToFraction: (fraction: number) =>
+        jumpToPx(Math.max(0, Math.min(1, fraction)) * maxScrollPx(geomRef.current)),
+      scrollTop: (px: number) => jumpToPx(px),
       copy,
       viewport: viewportInfo,
       transitionCapture,
@@ -547,16 +660,23 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
   const replanPendingRef = useRef(false);
   useLayoutEffect(() => {
     const planAndLoad = () => {
-      const items = virtualizer.getVirtualItems();
-      if (!items.length) {
+      // The LIVE window (the state ref can be ahead of the rendered topPx
+      // mid-gesture); a fresh read per invocation keeps the batch
+      // continuation on the freshest range.
+      const lv = visibleWindow(
+        scrollRefState.current.topPx,
+        geomRef.current,
+        TRANSITION_OVERSCAN_ROWS,
+      );
+      if (!lv.count) {
         return;
       }
       if (inFlightRef.current) {
         replanPendingRef.current = true;
         return;
       }
-      const first = items[0].index;
-      const last = items[items.length - 1].index;
+      const first = lv.first;
+      const last = lv.first + lv.count - 1;
       const ranges = plannerRef.current.plan(first, last, rowCountRef.current);
       if (!ranges.length) {
         return;
@@ -612,25 +732,18 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
       })();
     };
     planAndLoad();
-    // Epochs are deps too: an equal-count file or visibility change resets
-    // the planner above but keeps rowCount/virtualItems, so the refetch
-    // would otherwise never trigger.
-  }, [virtualItems, rowCount, fileEpoch, visibilityEpoch]);
+    // The painted window's boundaries are the deps: a sub-row px move that
+    // keeps the same first/last row needs no refetch. Epochs are deps too:
+    // an equal-count file or visibility change resets the planner above but
+    // keeps the range, so the refetch would otherwise never trigger.
+  }, [win.first, win.count, rowCount, fileEpoch, visibilityEpoch]);
 
-  // §4: horizontal scroll by mouse-wheel tilt only; the wheel handler applies
-  // a horizontal delta when it dominates the vertical one. Trackpad two-finger
-  // horizontal flicks are treated the same (spec interpretation; §4 rules
-  // block trackpad gestures - distinguishing them from wheel tilt is not
-  // possible in the webview, so the behavior is unified).
-  const onWheel = (e: React.WheelEvent) => {
-    if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
-      const viewport = scrollRef.current;
-      if (viewport && viewport.scrollWidth > viewport.clientWidth) {
-        e.preventDefault();
-        viewport.scrollLeft += e.deltaX;
-      }
-    }
-  };
+  // §4 scrolling, log_viewer2-xe0: the wheel integrates into the JS scroll
+  // state (the listener is passive:false, otherwise the engine would try a
+  // native scroll on every event); ONE handler behind both paths — the
+  // native event and the headless `wheel` action both call wheelAction.
+  // Horizontal deltas keep the native scroller (§4 wheel tilt; trackpad
+  // two-finger horizontal flicks are treated the same, spec interpretation).
 
   const onRowActivate = (index: number, e: React.MouseEvent) => {
     // Menu closes on any row interaction; the click kind follows §4:
@@ -731,6 +844,123 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
     return parts;
   };
 
+  // §4 keyboard scrolling: arrows step 40 px (the native engine's step),
+  // pages step the viewport minus one row, Home/End reach the edges. The
+  // listener is window-level (the §4 scroller has no focus requirement);
+  // text inputs keep their keys (the :13 cmdline and search field).
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const t = e.target;
+      if (
+        t instanceof HTMLInputElement ||
+        t instanceof HTMLTextAreaElement ||
+        (t instanceof HTMLElement && t.isContentEditable)
+      ) {
+        return;
+      }
+      const max = maxScrollPx(geomRef.current);
+      if (max <= 0) {
+        return;
+      }
+      const stepPx =
+        e.key === "ArrowDown"
+          ? 40
+          : e.key === "ArrowUp"
+            ? -40
+            : e.key === "PageDown"
+              ? Math.max(0, geomRef.current.viewportPx - ROW_HEIGHT_PX)
+              : e.key === "PageUp"
+                ? -Math.max(0, geomRef.current.viewportPx - ROW_HEIGHT_PX)
+                : null;
+      if (stepPx !== null) {
+        e.preventDefault();
+        jumpToPx(scrollRefState.current.topPx + stepPx);
+      } else if (e.key === "Home") {
+        e.preventDefault();
+        jumpToPx(0);
+      } else if (e.key === "End") {
+        e.preventDefault();
+        jumpToPx(max);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+    // Handlers touch only stable refs/setters; attach once.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // The wheel listener (passive:false) + the menu-close-on-scroll rule.
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (!el) {
+      return;
+    }
+    const onWheelNative = (e: WheelEvent) => {
+      if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
+        if (el.scrollWidth > el.clientWidth) {
+          e.preventDefault();
+          el.scrollLeft += e.deltaX;
+        }
+        return;
+      }
+      if (e.deltaY === 0) {
+        return;
+      }
+      e.preventDefault();
+      // Scrolling away closes the menu (the §4 onScroll rule still holds —
+      // horizontal native scrolls close it via the onScroll prop below).
+      setMenuPos(null);
+      wheelAction(e.deltaY, e.deltaMode, e.timeStamp);
+    };
+    el.addEventListener("wheel", onWheelNative, { passive: false });
+    return () => el.removeEventListener("wheel", onWheelNative);
+    // wheelAction touches only stable refs/setters; attach once.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // The full-file scrollbar (log_viewer2-xe0): a track thumb whose geometry
+  // comes from scrollState; drag = 1:1, track click = jump (thumb centers
+  // on the pointer). Window-level mouseup ends the drag (same pattern as
+  // the column resize).
+  const scrollbarRef = useRef<HTMLDivElement | null>(null);
+  const onScrollbarDown = (e: React.MouseEvent) => {
+    const sb = scrollbarRef.current;
+    if (!sb) {
+      return;
+    }
+    e.preventDefault();
+    setMenuPos(null);
+    stopMomentum();
+    const rect = sb.getBoundingClientRect();
+    const g = geomRef.current;
+    const tg = thumbGeometry(scrollRefState.current.topPx, g, rect.height);
+    const y = e.clientY - rect.top;
+    const onThumb = y >= tg.thumbTopPx && y <= tg.thumbTopPx + tg.thumbPx;
+    // Track click = jump: pointer position becomes the thumb's center. The
+    // thumb-coordinate target maps ONCE through topFromThumbTop (an earlier
+    // draft double-mapped and slammed into the range edge — the drag test
+    // caught it).
+    const startThumbTop = onThumb ? tg.thumbTopPx : y - tg.thumbPx / 2;
+    if (!onThumb) {
+      applyScroll(
+        setTopPx(scrollRefState.current, topFromThumbTop(g, rect.height, startThumbTop), g),
+      );
+    }
+    const startY = e.clientY;
+    const move = (ev: MouseEvent) => {
+      const dy = ev.clientY - startY;
+      applyScroll(
+        setTopPx(scrollRefState.current, topFromThumbTop(g, rect.height, startThumbTop + dy), g),
+      );
+    };
+    const up = () => {
+      window.removeEventListener("mousemove", move);
+      window.removeEventListener("mouseup", up);
+    };
+    window.addEventListener("mousemove", move);
+    window.addEventListener("mouseup", up);
+  };
+
   const menuCommands: ContextMenuProps = {    x: 0,
     y: 0,
     // Copy commands. §4 Pin/Unpin are live since q1f.1: the presence comes
@@ -755,26 +985,27 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
       : undefined,
   };
 
+  // Scrollbar geometry derives from the rendered px (render purity); the
+  // track spans the viewport height. Hidden while the file fits.
+  const sbGeom = thumbGeometry(topPx, geom, vh);
   return (
-    <div
-      className="table-scroll"
-      ref={scrollRef}
-      onWheel={onWheel}
-      // Scrolling away or clicking outside the rows closes the menu.
-      onScroll={() => setMenuPos(null)}
-      onMouseDown={() => setMenuPos(null)}
-    >
+    <div className="table-root">
+      <div
+        className="table-scroll"
+        ref={scrollRef}
+        // Scrolling away or clicking outside the rows closes the menu (the
+        // vertical wheel path closes it in the wheel listener).
+        onScroll={() => setMenuPos(null)}
+        onMouseDown={() => setMenuPos(null)}
+      >
       <div
         className="table-inner"
         style={{
-          // The extra ROW at the end is the under-header slack: virtual rows
-          // render at +ROW_HEIGHT (they slide under the sticky header) and
-          // must fill the viewport down to the last band. The padding that
-          // used to "reserve" the header row above sat in flow BEFORE the
-          // sticky header and pushed it one row down: at scrollTop=0 the
-          // header showed a row-height gap above and covered row 0 (abspos
-          // rows are unaffected by the padding — 2026-11-25 top-gap bug).
-          height: virtualizer.getTotalSize() + ROW_HEIGHT_PX,
+          // log_viewer2-xe0: the inner fills the viewport exactly — the
+          // scroll offset lives in the JS state, not in an overflow range.
+          // The old content height (rowCount*ROW + ROW) would only re-create
+          // the 2^25 px clamp this design removes.
+          height: "100%",
           // Resizable columns (design 2026-11-25-column-resize): the inner
           // layer carries the scroll width; when the effective widths fit
           // the viewport, min-width below the width leaves the block at
@@ -808,13 +1039,13 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
             ),
           )}
         </div>
-        {virtualItems.map((vi) => {
+        {Array.from({ length: win.count }, (_, k) => win.first + k).map((index) => {
           // Painted read, deliberately UNGATED (stale-while-revalidate): the
           // rendered row shows any epoch's entry until the fresh one lands.
           // During a painted-freeze transition the map is the frozen
           // pre-change snapshot (see paintedRows) — the freeze decides the
           // gating, not the epoch stamp.
-          const row = paintedRows.get(vi.index)?.row;
+          const row = paintedRows.get(index)?.row;
           // The band's race windows (owner repro 2026-12-01 runs 1+2): the
           // sequence indexes and the painted content re-key at different
           // times (the console's remap dispatch races the flip in BOTH
@@ -829,30 +1060,54 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
           // so the band cannot detach from the selected row — the 2026-12-01
           // race windows existed only in the probe-driven transition.
           const selected =
-            paintedSelection.selected.includes(vi.index);
+            paintedSelection.selected.includes(index);
           return (
             <div
-              key={vi.key}
-              className={`row${selected ? " selected" : ""}${vi.index % 2 === 1 ? " zebra" : ""}${row ? ` lvl-${row.level}` : ""}`}
+              key={index}
+              className={`row${selected ? " selected" : ""}${index % 2 === 1 ? " zebra" : ""}${row ? ` lvl-${row.level}` : ""}`}
               style={{
                 position: "absolute",
-                transform: `translateY(${vi.start + ROW_HEIGHT_PX}px)`,
+                // Same px math as the old virtualizer rows (vi.start = index*ROW,
+                // +ROW slides under the sticky header) — offset by the JS
+                // scroll state's topPx instead of the native scrollTop.
+                transform: `translateY(${index * ROW_HEIGHT_PX - topPx + ROW_HEIGHT_PX}px)`,
                 height: ROW_HEIGHT_PX,
                 // Same template as the header (design 2026-11-25-column-resize).
                 gridTemplateColumns: columnGridTemplate(effective),
                 width: columnTotal(effective),
               }}
-              onClick={(e) => onRowActivate(vi.index, e)}
+              onClick={(e) => onRowActivate(index, e)}
               onContextMenu={openMenu}
             >
               <span className="cell cell-line">{row ? row.line_no : ""}</span>
               <span className="cell cell-time">{row ? row.time_display : ""}</span>
               <span className="cell cell-category">{row ? row.category : ""}</span>
-              <span className="cell cell-message">{renderMessage(vi.index, row)}</span>
+              <span className="cell cell-message">{renderMessage(index, row)}</span>
             </div>
           );
         })}
       </div>
+      </div>
+      {!sbGeom.hidden && (
+        // The full-file scrollbar (log_viewer2-xe0): the native track could
+        // not reach past the 2^25 px clamp, so the thumb is ours — geometry
+        // from scrollState, drag = 1:1, track click = jump.
+        <div
+          className="table-scrollbar"
+          ref={scrollbarRef}
+          data-scrollbar=""
+          onMouseDown={onScrollbarDown}
+        >
+          <div
+            className="table-scrollbar-thumb"
+            data-scrollbar-thumb=""
+            style={{
+              height: sbGeom.thumbPx,
+              transform: `translateY(${sbGeom.thumbTopPx}px)`,
+            }}
+          />
+        </div>
+      )}
       {menuPos && (
         <div
           className="context-menu-layer"
