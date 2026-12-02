@@ -80,6 +80,12 @@ export const commands = {
 	fhpSave: (path: string, content: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("fhp_save", { path, content }, options),
 	fhpLoad: (path: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("fhp_load", { path }, options),
 	/**
+	 *  §10.2 Load FHP, apply step: the UI parsed and validated the file shape,
+	 *  this replaces the whole Filters · Highlights · Pinned state with the
+	 *  preset in one atomic transaction.
+	 */
+	fhpApply: (filters: FhpCriterionArgDto[], highlights: FhpHighlightArgDto_Deserialize[], pins: FhpCriterionArgDto[], options?: InvokeOptions) => __TAURI_INVOKE<null>("fhp_apply", { filters, highlights, pins }, options),
+	/**
 	 *  Persist the resizable table column widths (design
 	 *  2026-11-25-column-resize); validation lives in
 	 *  [`normalize_column_widths`].
@@ -171,6 +177,46 @@ export type CriterionDto = {
 	mode: string,
 	pattern: string,
 	enabled: boolean,
+};
+
+/**  One filter/pin entry of an apply payload (the UI's parsed FhpFilter). */
+export type FhpCriterionArgDto = {
+	mode: string,
+	pattern: string,
+	enabled: boolean,
+};
+
+/**
+ *  One highlight entry (the UI's parsed FhpHighlight): the palette slot and
+ *  the user override color travel with the rule (§10.2 "подсветка — вместе
+ *  с цветом").
+ */
+export type FhpHighlightArgDto = FhpHighlightArgDto_Serialize | FhpHighlightArgDto_Deserialize;
+
+/**
+ *  One highlight entry (the UI's parsed FhpHighlight): the palette slot and
+ *  the user override color travel with the rule (§10.2 "подсветка — вместе
+ *  с цветом").
+ */
+export type FhpHighlightArgDto_Deserialize = {
+	mode: string,
+	pattern: string,
+	enabled: boolean,
+	color_index: number,
+	override_color?: string | null,
+};
+
+/**
+ *  One highlight entry (the UI's parsed FhpHighlight): the palette slot and
+ *  the user override color travel with the rule (§10.2 "подсветка — вместе
+ *  с цветом").
+ */
+export type FhpHighlightArgDto_Serialize = {
+	mode: string,
+	pattern: string,
+	enabled: boolean,
+	color_index: number,
+	override_color: string | null,
 };
 
 /**

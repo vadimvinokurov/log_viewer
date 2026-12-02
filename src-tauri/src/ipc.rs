@@ -399,6 +399,130 @@ pub(crate) fn add_pin_inner(vis: &VisState, mode: &str, pattern: &str) -> Result
   guard.add_criterion(mode, pattern, false)
 }
 
+// ---- FHP apply (FUNCTIONAL_SPEC §10.2): wholesale replacement of the
+// Filters · Highlights · Pinned lists by one parsed preset. ----
+
+/// One filter/pin entry of an apply payload (the UI's parsed FhpFilter).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
+pub struct FhpCriterionArgDto {
+  pub mode: String,
+  pub pattern: String,
+  pub enabled: bool,
+}
+
+/// One highlight entry (the UI's parsed FhpHighlight): the palette slot and
+/// the user override color travel with the rule (§10.2 "подсветка — вместе
+/// с цветом").
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
+pub struct FhpHighlightArgDto {
+  pub mode: String,
+  pub pattern: String,
+  pub enabled: bool,
+  pub color_index: u8,
+  pub override_color: Option<String>,
+}
+
+/// Replace the filter list, the pin list and the highlight list with the
+/// preset's contents (§10.2 Load FHP): every previous filter, pin (line-row
+/// ones included) and highlight is dropped first; parsed entries land with
+/// their saved on/off state, palette slot and override color. VALIDATION
+/// FIRST — an invalid entry (unknown mode, color index beyond the §9
+/// palette, an override that is not a CSS hex color) is refused with
+/// `Err` and the current state stays untouched (§10.2: on error the user
+/// keeps the loaded state). A `lineno` pin is applied as sent (the UI
+/// boundary drops it); pure so the test module can cover it.
+pub(crate) fn fhp_apply_inner(
+  vis: &VisState,
+  hl: &HighlightState,
+  filters: Vec<FhpCriterionArgDto>,
+  highlights: Vec<FhpHighlightArgDto>,
+  pins: Vec<FhpCriterionArgDto>,
+) -> Result<(), String> {
+  // Pass 1 — compile and validate everything before mutating anything.
+  let mut filter_parts = Vec::with_capacity(filters.len());
+  for f in &filters {
+    let matcher = matcher_from_parts(&f.mode, &f.pattern)?;
+    filter_parts.push(matcher);
+  }
+  let mut pin_parts = Vec::with_capacity(pins.len());
+  for p in &pins {
+    let matcher = matcher_from_parts(&p.mode, &p.pattern)?;
+    pin_parts.push(matcher);
+  }
+  let mut highlight_parts = Vec::with_capacity(highlights.len());
+  for h in &highlights {
+    let rule = highlight_rule_from_parts(&h.mode, &h.pattern)?;
+    if h.color_index >= logviewer_core::highlights::PALETTE_SIZE as u8 {
+      return Err(format!(
+        "bad highlight color index {}: expected 0..{}",
+        h.color_index,
+        logviewer_core::highlights::PALETTE_SIZE
+      ));
+    }
+    if let Some(hex) = &h.override_color
+      && !is_css_hex_color(hex)
+    {
+      return Err(format!(
+        "bad highlight color {hex:?}: expected a CSS \"#rrggbb\" value"
+      ));
+    }
+    highlight_parts.push(rule);
+  }
+
+  // Pass 2 — apply atomically: clear wholesale, rebuild entry by entry.
+  {
+    let mut guard = vis.lock().map_err(|_| lock_err())?;
+    while !guard.filter_meta.is_empty() {
+      guard.vis.remove_filter(0);
+      guard.filter_meta.remove(0);
+    }
+    while !guard.pin_meta.is_empty() {
+      guard.vis.remove_pin(0);
+      guard.pin_meta.remove(0);
+    }
+    for (arg, matcher) in filters.iter().zip(filter_parts) {
+      guard.filter_meta.push(CriterionMeta {
+        mode: arg.mode.clone(),
+        pattern: arg.pattern.clone(),
+        enabled: arg.enabled,
+      });
+      guard.vis.add_filter(matcher);
+      if !arg.enabled {
+        let last = guard.filter_meta.len() - 1;
+        guard.vis.set_filter_enabled(last, false);
+      }
+    }
+    for (arg, matcher) in pins.iter().zip(pin_parts) {
+      guard.pin_meta.push(CriterionMeta {
+        mode: arg.mode.clone(),
+        pattern: arg.pattern.clone(),
+        enabled: arg.enabled,
+      });
+      guard.vis.add_pin(matcher);
+      if !arg.enabled {
+        let last = guard.pin_meta.len() - 1;
+        guard.vis.set_pin_enabled(last, false);
+      }
+    }
+    guard.invalidate();
+  }
+  {
+    let mut guard = hl.lock().map_err(|_| lock_err())?;
+    guard.engine.clear();
+    guard.meta.clear();
+    for (arg, rule) in highlights.iter().zip(highlight_parts) {
+      guard.engine.add_with_color(rule, arg.color_index, arg.enabled);
+      guard.meta.push(HighlightMeta {
+        mode: arg.mode.clone(),
+        pattern: arg.pattern.clone(),
+        enabled: arg.enabled,
+        override_color: arg.override_color.clone(),
+      });
+    }
+  }
+  Ok(())
+}
+
 pub(crate) fn set_filter_enabled_inner(vis: &VisState, id: u32, on: bool) -> Result<(), String> {
   let mut guard = vis.lock().map_err(|_| lock_err())?;
   let id = id as usize;
@@ -963,6 +1087,21 @@ pub async fn fhp_load(path: String) -> Result<String, String> {
   fhp_load_inner(&path)
 }
 
+/// §10.2 Load FHP, apply step: the UI parsed and validated the file shape,
+/// this replaces the whole Filters · Highlights · Pinned state with the
+/// preset in one atomic transaction.
+#[tauri::command]
+#[specta::specta]
+pub async fn fhp_apply(
+  vis: tauri::State<'_, VisState>,
+  hl: tauri::State<'_, HighlightState>,
+  filters: Vec<FhpCriterionArgDto>,
+  highlights: Vec<FhpHighlightArgDto>,
+  pins: Vec<FhpCriterionArgDto>,
+) -> Result<(), String> {
+  fhp_apply_inner(&vis, &hl, filters, highlights, pins)
+}
+
 /// Validation of the `set_column_widths` payload (design
 /// 2026-11-25-column-resize): exactly four entries (line, time, category,
 /// message) in `1..=1_000_000`, or `None` to reset to unset. The UI clamps
@@ -1513,6 +1652,90 @@ mod tests {
     ));
     std::fs::create_dir_all(&dir).unwrap();
     dir
+  }
+
+  #[test]
+  fn fhp_apply_replaces_all_lists_and_preserves_states() {
+    let (file, vis, hl) = bridge(MIX, "fhp_apply");
+    // Pre-existing state a preset must replace wholesale.
+    add_filter_inner(&vis, "plain", "old").unwrap();
+    add_pin_inner(&vis, "lineno", "7").unwrap();
+    add_highlight_inner(&hl, "plain", "old").unwrap();
+
+    let filters = vec![
+      FhpCriterionArgDto {
+        mode: "plain".into(),
+        pattern: "timeout".into(),
+        enabled: false, // §10.2: an off filter is restored off
+      },
+      FhpCriterionArgDto { mode: "regex".into(), pattern: "retry".into(), enabled: true },
+    ];
+    let highlights = vec![
+      FhpHighlightArgDto {
+        mode: "plain".into(),
+        pattern: "disk".into(),
+        enabled: true,
+        color_index: 2, // §10.2: the palette slot survives
+        override_color: None,
+      },
+      FhpHighlightArgDto {
+        mode: "lineno".into(),
+        pattern: "42".into(),
+        enabled: false,
+        color_index: 9,
+        override_color: Some("#aabbcc".into()),
+      },
+    ];
+    let pins = vec![
+      FhpCriterionArgDto { mode: "plain".into(), pattern: "cfg".into(), enabled: true },
+      // a per-row pin may only arrive from a hand-edited file; the UI parse
+      // drops §10.2 lineno pins — the command applies what it is sent.
+      FhpCriterionArgDto { mode: "lineno".into(), pattern: "3".into(), enabled: true },
+    ];
+    fhp_apply_inner(&vis, &hl, filters.clone(), highlights.clone(), pins.clone())
+      .expect("valid preset applies");
+
+    let snap = visibility_snapshot_inner(&file, &vis, &hl).unwrap();
+    assert_eq!(
+      snap.filters.iter().map(|f| (f.pattern.as_str(), f.enabled)).collect::<Vec<_>>(),
+      vec![("timeout", false), ("retry", true)]
+    );
+    assert_eq!(
+      snap.pins.iter().map(|p| (p.pattern.as_str(), p.enabled)).collect::<Vec<_>>(),
+      vec![("cfg", true), ("3", true)]
+    );
+    assert_eq!(
+      snap.highlights.iter().map(|h| (h.pattern.as_str(), h.color_index, h.enabled)).collect::<Vec<_>>(),
+      vec![("disk", 2_u8, true), ("42", 9_u8, false)]
+    );
+    assert_eq!(snap.highlights[1].override_color.as_deref(), Some("#aabbcc"));
+
+    // A validation error leaves ALL existing state untouched (§10.2).
+    let bad_index = FhpHighlightArgDto {
+      mode: "plain".into(),
+      pattern: "x".into(),
+      enabled: true,
+      color_index: 20,
+      override_color: None,
+    };
+    let bad_color = FhpHighlightArgDto {
+      mode: "plain".into(),
+      pattern: "x".into(),
+      enabled: true,
+      color_index: 0,
+      override_color: Some("red".into()),
+    };
+    for bad_highlights in [vec![bad_index], vec![bad_color]] {
+      assert!(
+        fhp_apply_inner(&vis, &hl, filters.clone(), bad_highlights, pins.clone()).is_err(),
+        "invalid preset is refused"
+      );
+      let snap = visibility_snapshot_inner(&file, &vis, &hl).unwrap();
+      assert_eq!(snap.filters.len(), 2);
+      assert_eq!(snap.pins.len(), 2);
+      assert_eq!(snap.highlights.len(), 2);
+      assert_eq!(snap.filters[0].pattern, "timeout");
+    }
   }
 
   #[test]

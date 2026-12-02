@@ -70,6 +70,16 @@ impl HighlightEngine {
     self.bits.push(None);
   }
 
+  /// Adds a rule with an EXPLICIT palette color and on/off state (§10.2 FHP
+  /// apply: the preset keeps each rule's slot and checkbox). Counts toward
+  /// the session rotation like `add`, so a later `add` continues from the
+  /// next palette slot.
+  pub fn add_with_color(&mut self, rule: Rule, color_index: u8, enabled: bool) {
+    self.next_color = self.next_color.wrapping_add(1);
+    self.rules.push(Highlight { rule, color_index, enabled });
+    self.bits.push(None);
+  }
+
   /// Removes the rule at `idx`; an out-of-range `idx` is ignored (removal is
   /// only ever driven by the UI, which indexes into `rules()`).
   pub fn remove(&mut self, idx: usize) {
@@ -258,6 +268,21 @@ mod tests {
   }
 
   // ------------------------------------------------------------- palette
+
+  /// §10.2 FHP apply: an explicit-color add (the preset keeps each rule's
+  /// palette slot and on/off state), counting toward the rotation for later
+  /// session adds.
+  #[test]
+  fn add_with_color_preserves_explicit_color_and_counts_rotation() {
+    let mut e = HighlightEngine::new();
+    e.add_with_color(Rule::LineNo { line_no: 5 }, 4, false);
+    assert_eq!(e.rules()[0].color_index, 4);
+    assert!(!e.rules()[0].enabled);
+    // The explicit add counts toward the rotation: the next session add is
+    // slot 1, not the preset's slot 0.
+    e.add(Rule::LineNo { line_no: 6 });
+    assert_eq!(e.rules()[1].color_index, 1);
+  }
 
   #[test]
   fn add_assigns_colors_round_robin() {

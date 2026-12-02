@@ -60,6 +60,7 @@ fn build_bindings() -> tauri_specta::Builder<tauri::Wry> {
     ipc::fhp_presets_dir,
     ipc::fhp_save,
     ipc::fhp_load,
+    ipc::fhp_apply,
     ipc::set_column_widths,
     ipc::set_level_enabled,
     ipc::set_category_enabled,
