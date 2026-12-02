@@ -187,6 +187,9 @@ type Headless = {
   };
   load: (path: string) => Promise<unknown>;
   select: (index: number, kind: "click" | "toggle" | "range") => unknown;
+  /** §10.1/§12 list RPC the §10.2 scenario drives through the mirror. */
+  addFilter: (mode: string, pattern: string) => Promise<unknown>;
+  addPin: (mode: string, pattern: string) => Promise<unknown>;
   /** §10.2 FHP presets — exposed side the §10.2 describe drives. */
   saveFhp: () => Promise<unknown>;
   loadFhp: () => Promise<unknown>;
@@ -446,7 +449,7 @@ describe("headless FHP preset flow (§10.2)", () => {
         setCategoryEnabled: async () => null,
         setCategoriesBulk: async () => null,
         searchVisible: async () => ({ total: 0, positions: [] }),
-        visibilitySnapshot: snapshot,
+        visibilitySnapshot: async () => snapshot(),
         transitionFrame: async () => {
           throw new Error("no transitions in this scenario");
         },
