@@ -14,7 +14,9 @@
   sidebar 280px, tabs as pills, native-style 16px checkboxes in the tree.
   Layout — slim titlebar, full-bleed table, default 280px Categories sidebar docked right (hidden
   only by demand), 32px bottom bar
-  (Open/Reload · command line · level buttons). Page presents framed window mocks,
+  (Open/Reload · command line · level buttons). The sidebar carries a constant footer
+  with Save FHP / Load FHP — export/import of the Filters · Highlights · Pinned state
+  (§10.1). Page presents framed window mocks,
   component studies, and the token sheet.
 -->
 <style>
@@ -209,6 +211,11 @@
     background: var(--chrome); box-shadow: 0 8px 28px rgba(9, 18, 28, .13), 0 1px 3px rgba(9, 18, 28, .1);
   }
   .tree.grow { flex: 1 1 auto; }
+  .side-foot {
+    border-top: 1px solid var(--border); padding: 6px 8px;
+    display: flex; gap: 6px;
+  }
+  .side-foot .btn { flex: 1; text-align: center; }
   .tree .row b { color: var(--accent); font-weight: 600; }
   .treecap { color: var(--muted); font-size: 12.5px; max-width: 60ch; }
 
@@ -423,6 +430,10 @@
             <div class="row off"><span class="tw">·</span><input type="checkbox"><span class="nm">cache</span><span class="ct">14k</span></div>
             <div class="row"><span class="tw">·</span><input type="checkbox" checked><span class="nm">uncategorized</span><span class="ct">2.6k</span></div>
           </div>
+          <div class="side-foot">
+            <span class="btn" role="button" tabindex="0">Save FHP</span>
+            <span class="btn" role="button" tabindex="0">Load FHP</span>
+          </div>
         </div>
       </div>
       <div class="bbar">
@@ -554,6 +565,10 @@
         <div class="row off"><input type="checkbox"><span class="nm">:fs ("auth" OR "login")</span><span class="ct">✕</span></div>
         <div class="row"><input type="checkbox" checked><span class="nm">:fn 12034</span><span class="ct">✕</span></div>
         <div class="row"><input type="checkbox" checked><span class="nm">:fr ^retry</span><span class="ct">✕</span></div>
+      </div>
+      <div class="side-foot">
+        <span class="btn" role="button" tabindex="0">Save FHP</span>
+        <span class="btn" role="button" tabindex="0">Load FHP</span>
       </div>
     </div>
   </div>
