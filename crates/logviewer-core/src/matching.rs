@@ -100,6 +100,16 @@ impl Matcher {
     }
   }
 
+  /// The exact line number of a `LineNo` matcher, `None` for every other
+  /// mode (cx4.4: a line-number criterion's bitset is the trivial single
+  /// bit — the build pass skips it).
+  pub(crate) fn line_no_value(&self) -> Option<u32> {
+    match &self.kind {
+      Kind::LineNo(n) => Some(*n),
+      _ => None,
+    }
+  }
+
   /// Does this criterion match `line_text` / the 1-based `line_no`?
   pub fn matches(&self, line_text: &str, line_no: u32) -> bool {
     match &self.kind {

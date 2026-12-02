@@ -656,17 +656,24 @@ pub(crate) fn rows_between(
   hl: &HighlightState,
 ) -> Result<Vec<RowDto>, String> {
   let window = lines.get(start..end).unwrap_or(&[]);
-  let hl = hl.lock().map_err(|_| lock_err())?;
+  let mut hl = hl.lock().map_err(|_| lock_err())?;
   // A cheap guard first: with no active rule every row gets an empty spans
   // list (to_row_dto default) and nothing else is computed.
   let has_active = hl.engine.rules().iter().any(|h| h.enabled);
+  // cx4.4: the rule fast path reads per-rule bitsets — build/refresh them
+  // HERE, once per window request (after a rule add or a file reload the
+  // first window pays the one streamed build pass; a warm engine pays
+  // nothing, and every span evaluation for a clear bit is then skipped).
+  if has_active {
+    hl.engine.ensure_bits(model);
+  }
   let rows = rows_for_lines(model, window);
   Ok(rows
     .iter()
     .map(|row| {
       let mut dto = to_row_dto(model, row);
       if has_active {
-        dto.spans = row_span_dtos(&hl, row);
+        dto.spans = row_span_dtos(&hl, model, row);
       }
       dto
     })
@@ -1113,14 +1120,22 @@ pub(crate) fn clear_highlights_inner(hl: &HighlightState) -> Result<(), String> 
 /// which the core function does not return; the byte-range semantics are
 /// the core's (`Matcher::spans`; LineNo colors the whole message). The two
 /// lists inside `HighlightShellState` are parallel, so `idx` addresses both.
+/// cx4.4 fast path: the caller ran `ensure_bits(&model)`, so a fresh rule
+/// bitset with a CLEAR bit answers "no spans" without evaluating the
+/// matcher — the output stays byte-identical (`row_spans_with_bits` vs
+/// `row_spans`, the core's dual-path oracle).
 pub(crate) fn row_span_dtos(
   hl: &HighlightShellState,
+  model: &FileModel,
   row: &logviewer_core::parser::Row,
 ) -> Vec<SpanDto> {
   let mut out = Vec::new();
   for (idx, h) in hl.engine.rules().iter().enumerate() {
     if !h.enabled {
       continue; // an off checkbox renders nothing (§9)
+    }
+    if hl.engine.rule_bit(model, idx, row.line_no) == Some(false) {
+      continue; // the cached bitset answers no match — nothing to render
     }
     let ranges: Vec<(usize, usize)> = match &h.rule {
       Rule::Pattern { matcher } => matcher.spans(&row.message),

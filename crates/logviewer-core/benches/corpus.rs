@@ -159,12 +159,12 @@ fn bench_visibility(c: &mut Criterion, label: &str, model: &FileModel) {
 
   // Fresh engine default (empty whitelist): the short-circuit floor.
   g.bench_function("recompute_empty_whitelist", |b| {
-    let vis = Visibility::new();
+    let mut vis = Visibility::new();
     b.iter(|| black_box(vis.visible_lines(model)))
   });
   // The shell state after load: every category enabled, no filters.
   g.bench_function("recompute_all_categories", |b| {
-    let vis = all_categories(model);
+    let mut vis = all_categories(model);
     b.iter(|| black_box(vis.visible_lines(model)))
   });
   // ..plus one enabled plain filter: the per-filter user cost.
@@ -194,7 +194,7 @@ fn search_pass(model: &FileModel, lines: &[u32], matcher: &Matcher) -> usize {
 
 fn bench_search(c: &mut Criterion, label: &str, model: &FileModel) {
   // The search input is the visible list with everything enabled (full set).
-  let vis = all_categories(model);
+  let mut vis = all_categories(model);
   let lines = vis.visible_lines(model);
   let n = lines.len();
   eprintln!("[{label}] visible set for search: {n} lines");
@@ -259,7 +259,7 @@ fn bench_get_rows(c: &mut Criterion, label: &str, model: &FileModel) {
   // The shell serves get_rows from its cached visible list; replicate the
   // lazy window path: visible_lines once (setup), then a window at 50%, then
   // the run fetch + field clones the DTO conversion performs.
-  let vis = all_categories(model);
+  let mut vis = all_categories(model);
   let lines = vis.visible_lines(model);
   let n = lines.len();
   let start = n / 2;

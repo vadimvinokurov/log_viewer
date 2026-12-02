@@ -31,7 +31,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use crate::matching::Matcher;
 use crate::parser::Level;
-use crate::workspace::{FileModel, LEVELS};
+use crate::workspace::{FileModel, LEVELS, LineBitset};
 
 /// One user criterion with an on/off switch (filters, pins).
 pub struct Criterion {
@@ -40,6 +40,16 @@ pub struct Criterion {
 }
 
 /// Combined visibility state over any loaded file (§7).
+///
+/// cx4.4: every criterion (filter, pin) carries a cached line bitset — the
+/// full-file membership of its matcher, built in ONE streamed pass at the
+/// next recompute after the criterion was added (or after a file reload
+/// invalidates the cache by generation). With the bitsets warm, a recompute
+/// is pure set algebra per the §7 formula: an ENABLED pin's rows bypass
+/// filters, categories and levels; everything else must pass the OR of the
+/// enabled filters' bitsets (or no active filter at all), the category mask
+/// and the enabled-level union. Enable/disable toggles and category/level
+/// clicks therefore never stream the file again.
 pub struct Visibility {
   /// Text filters; they combine with OR (§5, §7).
   filters: Vec<Criterion>,
@@ -50,6 +60,13 @@ pub struct Visibility {
   /// Whitelist of enabled category paths (§7, §10): an absent path — or an
   /// absent ancestor prefix of the row's path — means "disabled".
   categories_enabled: BTreeSet<String>,
+  /// The cx4.4 criterion bitsets, parallel to `filters`/`pins`; `None`
+  /// marks a criterion whose membership has not been built for the current
+  /// model generation yet (built in one pass by `ensure_criterion_bits`).
+  filter_bits: Vec<Option<LineBitset>>,
+  pin_bits: Vec<Option<LineBitset>>,
+  /// The `FileModel::generation` the bits were built against; 0 = none.
+  bits_generation: u64,
 }
 
 impl Default for Visibility {
@@ -73,30 +90,39 @@ impl Visibility {
       pins: Vec::new(),
       levels_enabled: [true; 6],
       categories_enabled: BTreeSet::new(),
+      filter_bits: Vec::new(),
+      pin_bits: Vec::new(),
+      bits_generation: 0,
     }
   }
 
-  /// Add a text filter, enabled (§10.1: a new filter starts checked).
+  /// Add a text filter, enabled (§10.1: a new filter starts checked). Its
+  /// bitset builds on the next recompute (one streamed pass — the same pass
+  /// the pre-cx4.4 pipeline paid per recompute).
   pub fn add_filter(&mut self, matcher: Matcher) -> &mut Self {
     self.filters.push(Criterion { matcher, enabled: true });
+    self.filter_bits.push(None);
     self
   }
 
   /// Remove the filter at `idx` (panics when out of range, like `Vec::remove`).
   pub fn remove_filter(&mut self, idx: usize) -> &mut Self {
     self.filters.remove(idx);
+    self.filter_bits.remove(idx);
     self
   }
 
   /// Add a pin, enabled (§10.1: a new pin starts checked).
   pub fn add_pin(&mut self, matcher: Matcher) -> &mut Self {
     self.pins.push(Criterion { matcher, enabled: true });
+    self.pin_bits.push(None);
     self
   }
 
   /// Remove the pin at `idx` (panics when out of range, like `Vec::remove`).
   pub fn remove_pin(&mut self, idx: usize) -> &mut Self {
     self.pins.remove(idx);
+    self.pin_bits.remove(idx);
     self
   }
 
@@ -130,34 +156,49 @@ impl Visibility {
   }
 
   /// Sorted (ascending) 1-based line numbers of all visible rows.
-  pub fn visible_lines(&self, model: &FileModel) -> Vec<u32> {
+  pub fn visible_lines(&mut self, model: &FileModel) -> Vec<u32> {
     self.visible_with_counts(model).0
   }
 
   /// For each level (in `LEVELS` order): rows that would be visible IF that
   /// level were enabled — text filters and categories applied, the level
   /// toggles ignored (§11).
-  pub fn level_counts_excluding_levels(&self, model: &FileModel) -> [u64; 6] {
+  pub fn level_counts_excluding_levels(&mut self, model: &FileModel) -> [u64; 6] {
     self.visible_with_counts(model).1
   }
 
-  /// One shared walk over the lines (§7, §16 stage 2 — the single pass
-  /// behind both `visible_lines` and `level_counts_excluding_levels`).
+  pub fn filter_bits(&self, idx: usize) -> Option<&LineBitset> {
+    self.filter_bits.get(idx).and_then(|slot| slot.as_ref())
+  }
+
+  pub fn pin_bits(&self, idx: usize) -> Option<&LineBitset> {
+    self.pin_bits.get(idx).and_then(|slot| slot.as_ref())
+  }
+
+  /// Resident size of the built criterion bitsets (the cx4.4 benchmark
+  /// composition line; one `line_count / 8` bitset per filter and pin).
+  pub fn criterion_bits_bytes(&self) -> usize {
+    self
+      .filter_bits
+      .iter()
+      .chain(self.pin_bits.iter())
+      .flatten()
+      .map(LineBitset::heap_bytes)
+      .sum()
+  }
+
+  /// One shared recompute (§7, §11) — the single pass behind both
+  /// `visible_lines` and `level_counts_excluding_levels`.
   ///
-  /// cx4.3 routing: with no ENABLED pin the category and level mechanisms
-  /// are pure set algebra over the load-time bitsets (`FileModel::
-  /// visibility_bits`) — a recompute without an active filter never touches
-  /// the file at all, and a filtered recompute streams only to judge the
-  /// filter text of the mask survivors. An enabled pin bypasses categories,
-  /// levels and filters (§12), so any row could be pinned: it forces the
-  /// full streaming walk, which stays in the tree as `visible_with_counts_
-  /// scan` — also the naive twin the bitset paths are tested against.
-  pub fn visible_with_counts(&self, model: &FileModel) -> (Vec<u32>, [u64; 6]) {
-    if !self.pins.iter().any(|c| c.enabled) {
-      let mask = self.build_category_mask(model.visibility_bits());
-      return self.visible_with_counts_via_bits(model, mask);
-    }
-    self.visible_with_counts_scan(model)
+  /// cx4.4: the answer is always pure bit algebra over the load-time cache
+  /// (`FileModel::visibility_bits`) plus the per-criterion bitsets; the
+  /// "pins force the scan" cx4.3 deviation is gone. The per-criterion
+  /// bitsets (re)build in ONE streamed pass inside `ensure_criterion_bits`
+  /// whenever a criterion was added or the file's generation changed — the
+  /// same single pass the pre-cx4.4 pipeline paid per recompute.
+  pub fn visible_with_counts(&mut self, model: &FileModel) -> (Vec<u32>, [u64; 6]) {
+    self.ensure_criterion_bits(model);
+    self.visible_with_counts_via_bits(model)
   }
 
   /// The `§10` category rule over the cache's distinct leaf paths, one
@@ -175,87 +216,111 @@ impl Visibility {
     mask
   }
 
-  /// The two bitset paths (cx4.3, both downstream of `build_category_mask`):
+  /// The full bitset recompute (cx4.4). Per flat word (bit `i` = 1-based
+  /// line `i + 1`):
   ///
-  /// - no ACTIVE filter (§7: disabled filters never narrow): counts are the
-  ///   mask-popcounts per level (§11 — the counters ignore the toggles), and
-  ///   the visible lines are mask ∩ enabled-level union, extracted in
-  ///   ascending order. No file access — the whole recompute is word sums.
-  /// - an active filter: the stream is consumed only for the mask survivors'
-  ///   filter text; masked-out rows return before any text work (the cx4.2
-  ///   walk judged category per row instead — the mask IS that judgement).
-  fn visible_with_counts_via_bits(
-    &self,
-    model: &FileModel,
-    mask: Vec<u64>,
-  ) -> (Vec<u32>, [u64; 6]) {
+  /// ```text
+  /// effective_filter = OR(enabled filter bitsets)   — all-ones when none are enabled (§7)
+  /// pinned           = OR(enabled pin bitsets)      — §12: bypasses everything
+  /// universe         = pinned | (effective_filter & category_mask)   (§11 counters' rows)
+  /// counts[l]        = popcount(level_bits[l] AND universe)          (toggles ignored)
+  /// visible          = pinned | (effective_filter & category_mask & level_union)
+  /// ```
+  ///
+  /// The output lines are the `visible` set walked word by word in
+  /// ascending order (the standing contract). No criterion bitset, no
+  /// streamed pass — a recompute after the bits built never touches the
+  /// file.
+  fn visible_with_counts_via_bits(&self, model: &FileModel) -> (Vec<u32>, [u64; 6]) {
     let bits = model.visibility_bits();
-    if !mask.iter().any(|&w| w != 0) {
-      // No category path survives §10 (the empty-whitelist floor): nothing
-      // can be visible, no counters, no scan.
-      return (Vec::new(), [0_u64; 6]);
+    let words = bits.flat_words();
+    let empty_out = || (Vec::new(), [0_u64; 6]);
+    if words == 0 {
+      return empty_out();
     }
-    if self.filters.iter().any(|c| c.enabled) {
-      // §7 with an active filter (no pin can be on — the dispatch routed
-      // those to the scan): the stream is consumed only to judge the filter
-      // text of the mask survivors; a masked-out row returns before any
-      // text work, and the §11 counters keep counting survivors per level
-      // regardless of the toggles.
-      let mut lines = Vec::new();
-      let mut counts = [0_u64; 6];
-      model.scan_lines(&mut |line_no, line| {
-        // The mask decides the category rule (§10) before any text work.
-        if !crate::workspace::mask_bit(&mask, line_no as usize - 1) {
-          return;
+    let cat = self.build_category_mask(bits);
+    let any_enabled_filter = self.filters.iter().any(|c| c.enabled);
+    let filters: Option<Vec<u64>> = if any_enabled_filter {
+      let mut f = vec![0_u64; words];
+      for (c, slot) in self.filters.iter().zip(self.filter_bits.iter()) {
+        // All slots are built post-`ensure_criterion_bits`; a missing one
+        // contributes nothing (a conservative lower bound, never wrong).
+        if c.enabled
+          && let Some(bs) = slot.as_ref()
+        {
+          bs.or_into_flatten(&mut f);
         }
-        let text = String::from_utf8_lossy(line);
-        if !self.matches_any_filter(&text, line_no) {
-          return;
+      }
+      Some(f)
+    } else {
+      None
+    };
+    let pinned: Option<Vec<u64>> = if self.pins.iter().any(|c| c.enabled) {
+      let mut p = vec![0_u64; words];
+      for (c, slot) in self.pins.iter().zip(self.pin_bits.iter()) {
+        if c.enabled
+          && let Some(bs) = slot.as_ref()
+        {
+          bs.or_into_flatten(&mut p);
         }
-        let parts = crate::parser::parse_parts(model.format(), line);
-        let level_idx = level_index(parts.level);
-        counts[level_idx] += 1;
-        if self.levels_enabled[level_idx] {
-          lines.push(line_no);
-        }
-      });
-      return (lines, counts);
+      }
+      Some(p)
+    } else {
+      None
+    };
+    if cat.iter().all(|&w| w == 0) && pinned.is_none() {
+      // The empty-whitelist floor: no category survives §10 and no pin
+      // bypasses — nothing can be visible or counted (cx4.3 shortcut).
+      return empty_out();
     }
-    // Pure bitset recompute (no active filter): per level, the §11 counter
-    // is the popcount of (category mask AND level bitset) — the counters
-    // ignore the toggles, so all six levels count. The visible set is the
-    // mask capped by the UNION of the enabled level bitsets, walked word by
-    // word in ascending order (the existing output contract).
-    let mut counts = [0_u64; 6];
-    for (l, level_bits) in bits.levels.iter().enumerate() {
-      counts[l] = level_bits.popcount_and(&mask);
-    }
-    let mut union = vec![0_u64; mask.len()];
+    // The §11 universe: rows passing filters + category, pins included.
+    let mut universe = vec![0_u64; words];
+    let mut visible = vec![0_u64; words];
+    let mut level_union = vec![0_u64; words];
     let mut any_level = false;
     for (l, level_bits) in bits.levels.iter().enumerate() {
       if self.levels_enabled[l] {
-        level_bits.or_into_flatten(&mut union);
+        level_bits.or_into_flatten(&mut level_union);
         any_level = true;
       }
     }
-    if !any_level {
-      return (Vec::new(), counts);
+    for (w, u) in universe.iter_mut().enumerate() {
+      let c = cat[w];
+      // `!0` = "no active filter narrows anything" (§7).
+      let f = filters.as_ref().map_or(!0, |f| f[w]);
+      let p = pinned.as_ref().map_or(0_u64, |p| p[w]);
+      *u = p | (f & c);
+      let lu = if any_level { level_union[w] } else { 0 };
+      visible[w] = p | (f & c & lu);
     }
+    let mut counts = [0_u64; 6];
+    for (l, level_bits) in bits.levels.iter().enumerate() {
+      counts[l] = level_bits.popcount_and(&universe);
+    }
+    // The extraction vector sees its exact final size once (cx4.3's
+    // capacity seed): the sum of the enabled levels' counts (§11 counters
+    // ignore the toggles) plus the pinned rows — every row belongs to one
+    // level bitset, so the pinned membership is the pin mask's popcount. A
+    // 20M-line output growing an unseeded `Vec` doubles through ~3x its
+    // final size in realloc copies — a needless RSS spike.
+    let pinned_count = pinned
+      .as_ref()
+      .map_or(0, |p| p.iter().map(|w| w.count_ones() as usize).sum());
     let mut lines: Vec<u32> = Vec::with_capacity(
       counts
         .iter()
         .zip(self.levels_enabled.iter())
         .filter(|(_, on)| **on)
         .map(|(c, _)| *c as usize)
-        .sum(),
+        .sum::<usize>()
+        + pinned_count,
     );
-    for (w, (&m, &u)) in mask.iter().zip(union.iter()).enumerate() {
-      let set = m & u;
-      if set == 0 {
+    for (w, &v) in visible.iter().enumerate() {
+      let mut rest = v;
+      if rest == 0 {
         continue;
       }
       let base = w as u32 * 64;
-      let mut rest = set;
       while rest != 0 {
         let b = rest.trailing_zeros();
         rest &= rest - 1;
@@ -264,6 +329,76 @@ impl Visibility {
       }
     }
     (lines, counts)
+  }
+
+  /// The cx4.4 criterion-bitset build (log_viewer2-cx4.4 action 1): every
+  /// unbuilt criterion gets a full-file membership bitset; ALL pending
+  /// criteria share ONE streamed pass (one I/O walk, one marginal matcher
+  /// evaluation per line each). A `LineNo` matcher's bitset is the trivial
+  /// single bit — it never costs a scan. A file reload invalidates the
+  /// whole cache by generation mismatch.
+  fn ensure_criterion_bits(&mut self, model: &FileModel) {
+    let generation = model.generation();
+    if self.bits_generation != generation {
+      for slot in self.filter_bits.iter_mut() {
+        *slot = None;
+      }
+      for slot in self.pin_bits.iter_mut() {
+        *slot = None;
+      }
+      self.bits_generation = generation;
+    }
+    // Move unbuilt slots out (the scan closure cannot borrow `self` both
+    // ways); each pending slot returns filled by index after the pass.
+    let mut work: Vec<(u8, usize, LineBitset, &Matcher)> = Vec::new();
+    for (idx, (slot, c)) in self.filter_bits.iter_mut().zip(self.filters.iter()).enumerate() {
+      if slot.is_some() {
+        continue;
+      }
+      match c.matcher.line_no_value() {
+        Some(n) if n >= 1 => {
+          let mut bs = LineBitset::new();
+          // A line number beyond the file's end lands outside the flat
+          // masks (the recompute ignores it — the matcher can't match).
+          bs.set_bit(n as usize - 1);
+          *slot = Some(bs);
+        }
+        _ => work.push((0, idx, LineBitset::new(), &c.matcher)),
+      }
+    }
+    for (idx, (slot, c)) in self.pin_bits.iter_mut().zip(self.pins.iter()).enumerate() {
+      if slot.is_some() {
+        continue;
+      }
+      match c.matcher.line_no_value() {
+        Some(n) if n >= 1 => {
+          let mut bs = LineBitset::new();
+          bs.set_bit(n as usize - 1);
+          *slot = Some(bs);
+        }
+        _ => work.push((1, idx, LineBitset::new(), &c.matcher)),
+      }
+    }
+    if !work.is_empty() {
+      // One streamed pass for every pending criterion: the full raw line
+      // (lossy UTF-8) is exactly the text the §7 engine matches on, and
+      // `line_no` is the 1-based contract.
+      model.scan_lines(&mut |line_no, line| {
+        let text = String::from_utf8_lossy(line);
+        for (_, _, bs, matcher) in work.iter_mut() {
+          if matcher.matches(&text, line_no) {
+            bs.set_bit(line_no as usize - 1);
+          }
+        }
+      });
+    }
+    for (kind, idx, bs, _) in work {
+      if kind == 0 {
+        self.filter_bits[idx] = Some(bs);
+      } else {
+        self.pin_bits[idx] = Some(bs);
+      }
+    }
   }
 
   /// The cx4.2 streaming walk, kept verbatim (the cx4.3 naive twin): the
@@ -699,7 +834,7 @@ mod tests {
   fn empty_model_yields_nothing() {
     let model = model_from("lv_visibility_empty", b"");
     assert_eq!(model.line_count(), 0);
-    let vis = all_categories(&model);
+    let mut vis = all_categories(&model);
     assert!(vis.visible_lines(&model).is_empty());
     assert_eq!(vis.level_counts_excluding_levels(&model), [0_u64; 6]);
   }
@@ -724,7 +859,7 @@ mod tests {
   #[test]
   fn shared_walk_on_empty_model_yields_nothing() {
     let model = model_from("lv_visibility_empty", b"");
-    let vis = all_categories(&model);
+    let mut vis = all_categories(&model);
     assert_eq!(vis.visible_with_counts(&model), (Vec::<u32>::new(), [0_u64; 6]));
   }
 
@@ -824,7 +959,8 @@ mod tests {
       data.push_str(&line);
       data.push('\n');
     }
-    model_from("lv_visibility_parity", data.as_bytes())
+    let prefix = if matches!(format, Format::Ksiva) { "lv_vis_parity_ksiva" } else { "lv_vis_parity_plain" };
+    model_from(prefix, data.as_bytes())
   }
 
   /// Every category AND its ancestor prefixes enabled — the shell's
@@ -843,13 +979,13 @@ mod tests {
   /// Dual-path oracle: the bitset fast path (cx4.3) and the streaming scan
   /// twin must decide the naive per-row ancestor walk row by row — identical
   /// line sets and level counts on all three paths.
-  fn check_parity(vis: &Visibility, model: &FileModel, ctx: &str) {
+  fn check_parity(vis: &mut Visibility, model: &FileModel, ctx: &str) {
     assert_eq!(
       vis.visible_with_counts(model),
       vis.visible_with_counts_reference(model),
       "parity failed (dispatch vs naive): {ctx}"
     );
-    // The streaming scan twin (the cx4.2 walk, kept for pins and as the
+    // The streaming scan twin (the cx4.2 walk, kept for reference and as the
     // naive oracle twin) must agree with the dispatch too — the dispatch may
     // route through either path, so both are held to the same result.
     assert_eq!(
@@ -862,19 +998,14 @@ mod tests {
       vis.visible_with_counts_reference(model),
       "parity failed (streaming scan vs naive): {ctx}"
     );
-    // And the bitset fast path directly (bypassing the dispatch gates) must
-    // produce the same visible set and counts for the same state — only when
-    // no pin is enabled: pins bypass categories, so with an enabled pin the
-    // dispatch leaves the bitset path and the direct call is not expected to
-    // match (§12).
-    if !vis.pins.iter().any(|c| c.enabled) {
-      let mask = vis.build_category_mask(model.visibility_bits());
-      assert_eq!(
-        vis.visible_with_counts_via_bits(model, mask),
-        vis.visible_with_counts(model),
-        "parity failed (bitset path vs dispatch): {ctx}"
-      );
-    }
+    // The full bitset path (cx4.4) directly, bypassing nothing: with the
+    // cx4.4 formula pins resolve through their own bitsets (§12), so the
+    // equality must hold for every state — enabled pins included.
+    assert_eq!(
+      vis.visible_with_counts_via_bits(model),
+      vis.visible_with_counts(model),
+      "parity failed (bitset path vs dispatch): {ctx}"
+    );
   }
 
   #[test]
@@ -887,13 +1018,14 @@ mod tests {
       for path in model.categories() {
         all_with_ancestors(path, &mut vis);
       }
-      check_parity(&vis, &model, &format!("[{format_label}] all enabled"));
+      check_parity(&mut vis, &model, &format!("[{format_label}] all enabled"));
       let (lines, _) = vis.visible_with_counts(&model);
       assert!(!lines.is_empty(), "[{format_label}] all enabled must show rows");
 
       // Empty whitelist: nothing visible, both engine paths hidden.
-      check_parity(&Visibility::new(), &model, &format!("[{format_label}] empty whitelist"));
-      let (lines, counts) = Visibility::new().visible_with_counts(&model);
+      check_parity(&mut Visibility::new(), &model, &format!("[{format_label}] empty whitelist"));
+      let mut fresh = Visibility::new();
+      let (lines, counts) = fresh.visible_with_counts(&model);
       assert!(lines.is_empty(), "[{format_label}] empty whitelist must hide all");
       assert_eq!(counts, [0_u64; 6]);
 
@@ -902,7 +1034,7 @@ mod tests {
       for path in ["app/main/db", "α/β/δ", "uncategorized"] {
         vis.set_category_enabled(path, true);
       }
-      check_parity(&vis, &model, &format!("[{format_label}] leaves only"));
+      check_parity(&mut vis, &model, &format!("[{format_label}] leaves only"));
 
       // Parents disabled on top of a full whitelist.
       let mut vis = Visibility::new();
@@ -911,7 +1043,7 @@ mod tests {
       }
       vis.set_category_enabled("app", false);
       vis.set_category_enabled("α", false);
-      check_parity(&vis, &model, &format!("[{format_label}] parents disabled"));
+      check_parity(&mut vis, &model, &format!("[{format_label}] parents disabled"));
 
       // A mid-node disabled: its children hide too.
       let mut vis = Visibility::new();
@@ -920,25 +1052,212 @@ mod tests {
       }
       vis.set_category_enabled("путь/вложенный", false);
       vis.set_category_enabled("café", false);
-      check_parity(&vis, &model, &format!("[{format_label}] mid nodes disabled"));
+      check_parity(&mut vis, &model, &format!("[{format_label}] mid nodes disabled"));
 
       // Pins: pinned rows bypass the category rule entirely (§12).
       vis.set_category_enabled("app", false);
       vis.add_pin(Matcher::line_no(2)).add_pin(Matcher::line_no(17));
       // And a filter narrows the passing set (OR semantics).
       vis.add_filter(Matcher::plain("message"));
-      check_parity(&vis, &model, &format!("[{format_label}] pins + filter + disabled parents"));
+      check_parity(&mut vis, &model, &format!("[{format_label}] pins + filter + disabled parents"));
 
       // Level toggles off must not disturb the per-level counters.
       vis.set_level_enabled(Level::Error, false);
       vis.set_level_enabled(Level::Trace, false);
-      check_parity(&vis, &model, &format!("[{format_label}] pins + filter + levels off"));
+      check_parity(&mut vis, &model, &format!("[{format_label}] pins + filter + levels off"));
       let (lines, _) = vis.visible_with_counts(&model);
       assert!(!lines.is_empty(), "[{format_label}] pins must stay visible");
 
       // Disabled pin: the rows fall back under the category rule.
       vis.set_pin_enabled(0, false);
-      check_parity(&vis, &model, &format!("[{format_label}] half-disabled pins"));
+      check_parity(&mut vis, &model, &format!("[{format_label}] half-disabled pins"));
     }
+  }
+
+  // --------------------------------------------- cx4.4 per-criterion bitsets
+
+  /// Lines covered by a criterion bitset (the ascending 1-based contract).
+  fn bitset_lines(bs: &LineBitset, words: usize) -> Vec<u32> {
+    let mut flat = vec![0_u64; words];
+    bs.or_into_flatten(&mut flat);
+    flat
+      .iter()
+      .enumerate()
+      .flat_map(|(w, &word)| {
+        (0..64)
+          .filter(move |&b| word & (1u64 << b) != 0)
+          .map(move |b| (w * 64 + b) as u32 + 1)
+      })
+      .collect()
+  }
+
+  /// The cx4.4 criterion cache: the recompute builds one bitset per filter
+  /// and per pin, and every bitset holds exactly the rows its matcher
+  /// selects (full raw line text, 1-based number — the naive membership).
+  #[test]
+  fn criterion_bitsets_hold_the_matcher_membership() {
+    let model = generated_model(Format::Ksiva);
+    let words = model.visibility_bits().flat_words();
+    let mut vis = all_categories(&model);
+    vis.add_filter(Matcher::plain("message"));
+    vis.add_filter(Matcher::plain("standalone"));
+    vis.add_filter(Matcher::line_no(7));
+    vis.add_pin(Matcher::line_no(11));
+    vis.add_pin(Matcher::plain("message 4"));
+    let _ = vis.visible_with_counts(&model);
+    let naive_lines = |matcher: &Matcher| -> Vec<u32> {
+      let mut out = Vec::new();
+      for i in 0..model.line_count() as usize {
+        let row = model.parsed_row(i).expect("row in range");
+        if matcher.matches(&model.line_text(i), row.line_no) {
+          out.push(row.line_no);
+        }
+      }
+      out
+    };
+    for (idx, c) in vis.filters.iter().enumerate() {
+      let bits = vis
+        .filter_bits(idx)
+        .unwrap_or_else(|| panic!("filter {idx} has no bitset"));
+      assert_eq!(bitset_lines(bits, words), naive_lines(&c.matcher), "filter {idx}");
+    }
+    for (idx, c) in vis.pins.iter().enumerate() {
+      let bits = vis
+        .pin_bits(idx)
+        .unwrap_or_else(|| panic!("pin {idx} has no bitset"));
+      assert_eq!(bitset_lines(bits, words), naive_lines(&c.matcher), "pin {idx}");
+    }
+  }
+
+  /// The cx4.4 dispatch with the full bitset formula: EVERY combination of
+  /// filter enable states, pin enable states, level toggles and category
+  /// restrictions must decide exactly what the streaming scan and the naive
+  /// per-row reference decide — multi-filter on/off mixes, pins inside
+  /// disabled categories, and the §12 level bypass included.
+  #[test]
+  fn bitset_path_matches_scan_and_naive_on_criteria_matrices() {
+    for (format_label, format) in [("a", Format::Ksiva), ("b", Format::Plain)] {
+      let model = generated_model(format);
+      let categories: Vec<String> = model.categories().map(str::to_owned).collect();
+      for (cat_label, whitelist) in [("all", 0_u8), ("parents off", 1_u8), ("leaves only", 2_u8)] {
+        let mut vis = Visibility::new();
+        match whitelist {
+          0 => {
+            for path in &categories {
+              all_with_ancestors(path, &mut vis);
+            }
+          }
+          1 => {
+            for path in &categories {
+              all_with_ancestors(path, &mut vis);
+            }
+            vis.set_category_enabled("app", false);
+            vis.set_category_enabled("α", false);
+          }
+          _ => {
+            for path in ["app/main/db", "α/β/δ", "uncategorized"] {
+              vis.set_category_enabled(path, true);
+            }
+          }
+        }
+        vis.add_filter(Matcher::plain("message")); // f0: most rows
+        vis.add_filter(Matcher::plain("standalone")); // f1: the 2-field rows
+        vis.add_filter(Matcher::line_no(10)); // f2: exactly one row
+        vis.add_pin(Matcher::plain("message 1")); // p0: several rows
+        vis.add_pin(Matcher::line_no(41)); // p1: one row
+        // All criteria start disabled (the cx4.4 off-state floor), then the
+        // matrix walks every enable combination.
+        for f in [0_usize, 1, 2] {
+          vis.set_filter_enabled(f, false);
+        }
+        for p in [0_usize, 1] {
+          vis.set_pin_enabled(p, false);
+        }
+        check_parity(&mut vis, &model, &format!("[{format_label}/{cat_label}] all off"));
+        for f2 in [false, true] {
+          for f1 in [false, true] {
+            for f0 in [false, true] {
+              vis.set_filter_enabled(0, f0);
+              vis.set_filter_enabled(1, f1);
+              vis.set_filter_enabled(2, f2);
+              for p1 in [false, true] {
+                for p0 in [false, true] {
+                  vis.set_pin_enabled(0, p0);
+                  vis.set_pin_enabled(1, p1);
+                  for (lvl_label, off) in
+                    [("levels on", 0_u8), ("err+trc off", 1_u8), ("all levels off", 2_u8)]
+                  {
+                    vis.set_level_enabled(Level::Error, off == 0);
+                    vis.set_level_enabled(Level::Trace, off == 0);
+                    check_parity(
+                      &mut vis,
+                      &model,
+                      &format!("[{format_label}/{cat_label} f={f0}{f1}{f2} p={p0}{p1} {lvl_label}]"),
+                    );
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /// §12 through the bitset path: an enabled pin bypasses filters, its
+  /// disabled category and its disabled level (the row stays visible), and
+  /// the §11 counter counts it — the cx4.4 formula, not the pin-forced scan.
+  #[test]
+  fn enabled_pin_bypasses_disabled_category_and_level_in_bits() {
+    let model = generated_model(Format::Ksiva);
+    // Line 8 (i=7) is a two-field line: UNCATEGORIZED (a category the tiny
+    // whitelist hides), level Msg, message "standalone7".
+    let mut vis = Visibility::new();
+    vis.set_category_enabled("α", true); // a whitelist hiding line 8's category
+    vis.add_filter(Matcher::plain("message")); // an active filter it also fails
+    vis.set_level_enabled(Level::Msg, false); // and its level is off
+    vis.add_pin(Matcher::line_no(8));
+    let (lines, counts) = vis.visible_with_counts(&model);
+    // Lines 5,15,25,35,45 are the exact-"a" whitelist rows legitimately
+    // passing (non-Msg levels, filter "message" matches their text); line 8
+    // is visible ONLY through the pin — filter, category and level all say
+    // no (§12).
+    assert_eq!(lines, vec![5, 8, 15, 25, 35, 45], "the pin bypasses filter, category and level");
+    assert_eq!(counts[level_index(Level::Msg)], 1, "§11 counts the pinned row");
+    // Parity with the streaming twin on the same state.
+    assert_eq!(
+      vis.visible_with_counts(&model),
+      vis.visible_with_counts_scan(&model)
+    );
+    // Disabling the pin removes the bypass again: line 8 is gone, the
+    // whitelist rows stay.
+    vis.set_pin_enabled(0, false);
+    assert_eq!(vis.visible_lines(&model), vec![5, 15, 25, 35, 45]);
+  }
+
+  /// The cx4.4 rebuild policy: bits follow the file's generation — a rebuilt
+  /// model invalidates every criterion bitset, and the next recompute
+  /// rebuilds them (the fresh bitsets again match the matchers).
+  #[test]
+  fn criterion_bitsets_follow_the_file_generation() {
+    let data = b"2024-01-01T10:00:00.000 app LOG_MSG alpha one\n2024-01-01T10:00:01.000 app LOG_ERR alpha two\n";
+    let path1 = std::env::temp_dir().join(format!("lv_bits_gen1-{}.log", std::process::id()));
+    std::fs::write(&path1, data).unwrap();
+    let (model1, _) = FileModel::load_path(&path1).unwrap();
+    let mut vis = Visibility::new();
+    for path in model1.categories() {
+      all_with_ancestors(path, &mut vis);
+    }
+    vis.add_filter(Matcher::plain("alpha"));
+    let _ = vis.visible_with_counts(&model1);
+    let words1 = model1.visibility_bits().flat_words();
+    assert_eq!(bitset_lines(vis.filter_bits(0).unwrap(), words1), vec![1, 2]);
+    // A new model: different generation, the same engine state — the stale
+    // bits must not leak into a recompute of the new file.
+    let (model2, _) = FileModel::load_path(&path1).unwrap();
+    assert_ne!(model1.generation(), model2.generation());
+    let words2 = model2.visibility_bits().flat_words();
+    let _ = vis.visible_with_counts(&model2);
+    assert_eq!(bitset_lines(vis.filter_bits(0).unwrap(), words2), vec![1, 2]);
   }
 }

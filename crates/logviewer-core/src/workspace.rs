@@ -44,19 +44,25 @@ const BITSET_CHUNK_WORDS: usize = 1024;
 /// steady size is exactly `max_bit / 8` bytes plus at most one chunk
 /// overhang. A recompute reads it into a flat word mask — the bitsets stay
 /// chunked forever, the flat form lives only inside one recompute.
-pub(crate) struct LineBitset {
+pub struct LineBitset {
   /// Chunk `c` covers bits `[c * 65 536, (c + 1) * 65 536)`: `BitsetChunk`
   /// words of zeroed heap, allocated on the first bit that reaches it.
   chunks: Vec<Box<[u64]>>,
 }
 
+impl Default for LineBitset {
+  fn default() -> Self {
+    LineBitset::new()
+  }
+}
+
 impl LineBitset {
-  pub(crate) fn new() -> LineBitset {
+  pub fn new() -> LineBitset {
     LineBitset { chunks: Vec::new() }
   }
 
   #[inline]
-  fn set_bit(&mut self, i: usize) {
+  pub fn set_bit(&mut self, i: usize) {
     const BITS_PER_CHUNK: usize = BITSET_CHUNK_WORDS * 64;
     let chunk = i / BITS_PER_CHUNK;
     if self.chunks.len() <= chunk {
@@ -73,7 +79,7 @@ impl LineBitset {
   /// OR the bitset into a flat word vector sized at least `flat_words()`
   /// words (a recompute's category or level mask). Words past the mask width
   /// (the last chunk's overhang) are skipped.
-  pub(crate) fn or_into_flatten(&self, acc: &mut [u64]) {
+  pub fn or_into_flatten(&self, acc: &mut [u64]) {
     for (c, chunk) in self.chunks.iter().enumerate() {
       let base = c * BITSET_CHUNK_WORDS;
       if base >= acc.len() {
@@ -88,7 +94,7 @@ impl LineBitset {
 
   /// Popcount of `bitset AND flat` — the §11 per-level counter against a
   /// built category mask.
-  pub(crate) fn popcount_and(&self, flat: &[u64]) -> u64 {
+  pub fn popcount_and(&self, flat: &[u64]) -> u64 {
     let mut ones = 0_u64;
     for (c, chunk) in self.chunks.iter().enumerate() {
       let base = c * BITSET_CHUNK_WORDS;
@@ -104,7 +110,13 @@ impl LineBitset {
   }
 
   #[cfg(test)]
-  fn bit(&self, i: usize) -> bool {
+  fn count_ones(&self) -> u32 {
+    self.chunks.iter().flatten().map(|w| w.count_ones()).sum()
+  }
+
+  /// One bit of the set (0-based line index); out of range = clear. The
+  /// cx4.4 rule/criterion fast-path readers use this.
+  pub fn bit(&self, i: usize) -> bool {
     const BITS_PER_CHUNK: usize = BITSET_CHUNK_WORDS * 64;
     self
       .chunks
@@ -115,24 +127,11 @@ impl LineBitset {
       })
   }
 
-  #[cfg(test)]
-  fn count_ones(&self) -> u32 {
-    self.chunks.iter().flatten().map(|w| w.count_ones()).sum()
-  }
-
-  fn heap_bytes(&self) -> usize {
+  /// Resident size of the chunks (the cx4.4 criterion-bits composition line).
+  pub fn heap_bytes(&self) -> usize {
     self.chunks.len() * BITSET_CHUNK_WORDS * size_of::<u64>()
   }
 }
-
-/// A set bit's line number in a flat mask: 0-based bit `i` = 1-based
-/// `line_no = i + 1` (the recompute candidates walk, cx4.3).
-pub(crate) fn mask_bit(mask: &[u64], i: usize) -> bool {
-  mask
-    .get(i / 64)
-    .is_some_and(|w| *w & (1_u64 << (i % 64)) != 0)
-}
-
 /// The cx4.3 visibility cache over one loaded file (log_viewer2-cx4.3):
 /// per-level and per-leaf line bitsets built during the load pass. Bit `i`
 /// of every bitset is the 0-based line index (`line_no = i + 1`). Leaves are
@@ -174,6 +173,11 @@ impl VisibilityBits {
 /// the 2 GiB benchmark corpus' average so the vector never regrows there.
 const BYTES_PER_LINE_ESTIMATE: usize = 100;
 
+/// One-past-the-last handed-out generation stamp (cx4.4): every load takes
+/// the next one, so a rebuilt model never collides with its predecessor —
+/// the staleness key of the per-criterion and per-rule bitset caches.
+static MODEL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// One parsed-window cache entry: `(offset, limit)` key with its rows.
 type WindowKey = (usize, usize);
 
@@ -182,6 +186,9 @@ pub struct FileModel {
   format: Format,
   /// Byte size of the backing file (UI file slot: "name · size").
   size: u64,
+  /// The cx4.4 generation stamp: unique per `load_path` call, the staleness
+  /// key of the per-criterion and per-rule bitset caches.
+  generation: u64,
   /// Source path, re-opened for every streaming scan pass; when it no
   /// longer opens the walk falls back to the mmap (see `scan_lines`).
   path: PathBuf,
@@ -290,6 +297,7 @@ impl FileModel {
       FileModel {
         format,
         size,
+        generation: MODEL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         path: path.to_owned(),
         time_interns: Mutex::new(times),
         category_interns: Mutex::new(category_interns),
@@ -315,6 +323,12 @@ impl FileModel {
   /// Byte size of the backing file (UI file slot: "name · size").
   pub fn size(&self) -> u64 {
     self.size
+  }
+
+  /// The cx4.4 generation stamp: one value per load, unique across loads —
+  /// the staleness key of the per-criterion and per-rule bitset caches.
+  pub fn generation(&self) -> u64 {
+    self.generation
   }
 
   /// Parsed rows of the half-open window `[offset, offset + limit)` (§16
@@ -593,6 +607,20 @@ mod tests {
     // Mock contract (UI design): the file slot shows "name · 842 MB" — the
     // byte size travels from the load, not a re-read of the path.
     assert_eq!(model.size(), data.len() as u64);
+  }
+
+  /// cx4.4: every load gets a fresh generation stamp — the criterion-bitset
+  /// staleness key (a rebuilt model invalidates cached bitsets).
+  #[test]
+  fn generation_differs_between_loads_and_stable_within_one_model() {
+    let data = b"2024-01-01T10:00:00.000 app LOG_MSG a\n";
+    let path = temp_file("lv_ws_gen1.log", data);
+    let path2 = temp_file("lv_ws_gen2.log", data);
+    let (m1, _) = FileModel::load_path(&path).unwrap();
+    let (m2, _) = FileModel::load_path(&path2).unwrap();
+    assert_ne!(m1.generation(), m2.generation(), "fresh load, fresh stamp");
+    assert_eq!(m1.generation(), m1.generation(), "stable within one model");
+    assert_eq!(m2.generation(), m2.generation());
   }
 
   #[test]
