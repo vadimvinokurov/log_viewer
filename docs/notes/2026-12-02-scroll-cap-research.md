@@ -1,6 +1,9 @@
 # Scroll cap 2^25 px: research (fresh, 2026-12-02)
 
-Draft note — conclusions go to the eventual bead. Superseded bead
+resolution: log_viewer2-xe0 — option 1 (JS-owned scroll state) landed;
+see the bead for [Actions]/[Acceptance] and ui/src/scrollState.ts.
+
+Draft note — conclusions went to the bead. Superseded bead
 log_viewer2-8xq (compressed scroll + scroll-window pivot) was deleted by the
 owner; do NOT treat its designs as constraints.
 
