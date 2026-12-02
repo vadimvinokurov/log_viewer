@@ -24,7 +24,7 @@ const RAW_SNAPSHOT = {
     { id: 1, mode: "regex", pattern: "^retry", enabled: false },
   ],
   pins: [{ id: 0, mode: "lineno", pattern: "12034", enabled: true }],
-  time_ranges: [{ id: 1, command: ":t 10:10:00.000–10:10:59.999", enabled: true }],
+  time_ranges: [{ id: 0, command: ":t 10:10:00.000–10:10:59.999", enabled: true }],
   categories_enabled: ["app/main/db", "app"],
   highlights: [
     { id: 0, mode: "plain", pattern: "timeout", enabled: true, color_index: 0, override_color: null },
@@ -370,7 +370,7 @@ describe("time-range snapshot normalization (design 2026-12-03)", () => {
     // renormalizes the time text; the command carries the ":t " prefix;
     // ids are 0-based per the filters/pins convention).
     expect(snap.timeRanges).toEqual([
-      { id: 1, command: ":t 10:10:00.000–10:10:59.999", enabled: true },
+      { id: 0, command: ":t 10:10:00.000–10:10:59.999", enabled: true },
     ]);
   });
 
