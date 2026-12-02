@@ -45,13 +45,23 @@ pub fn load_preset(path: &Path) -> Result<String, std::io::Error> {
 mod tests {
   use super::*;
   use std::fs;
+  use std::sync::atomic::{AtomicU64, Ordering};
+
+  // Parallel tests must never share a temp base: the clock's sub-second
+  // resolution repeats across threads, so collide-proof names need a per-process
+  // sequence counter (same pattern as settings::tests::temp_dir).
+  static SEQ: AtomicU64 = AtomicU64::new(0);
 
   fn temp_base() -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-      .duration_since(std::time::UNIX_EPOCH)
-      .map(|d| d.subsec_nanos())
-      .unwrap_or_default();
-    let dir = std::env::temp_dir().join(format!("lv-fhp-{}-{}", std::process::id(), nanos));
+    let n = SEQ.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!(
+      "lv-fhp-{}-{}-{n}",
+      std::process::id(),
+      std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default()
+    ));
     fs::create_dir_all(&dir).unwrap();
     dir
   }
