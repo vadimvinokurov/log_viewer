@@ -380,11 +380,11 @@ impl Visibility {
       }
     }
     if !work.is_empty() {
-      // One streamed pass for every pending criterion: the full raw line
-      // (lossy UTF-8) is exactly the text the §7 engine matches on, and
-      // `line_no` is the 1-based contract.
+      // One streamed pass for every pending criterion: the match text is the
+      // §3 message field (§5/§7/§12 scoping — patterns match the parsed
+      // message only), and `line_no` is the 1-based contract.
       model.scan_lines(&mut |line_no, line| {
-        let text = String::from_utf8_lossy(line);
+        let text = String::from_utf8_lossy(crate::parser::parse_parts(model.format(), line).message);
         for (_, _, bs, matcher) in work.iter_mut() {
           if matcher.matches(&text, line_no) {
             bs.set_bit(line_no as usize - 1);
@@ -434,18 +434,19 @@ impl Visibility {
         }
         return;
       }
-      // Lossy UTF-8 of the full raw line: borrowed when the bytes are valid
-      // (no allocation), the same text the §7 engine matched on in stage 1.
-      let text = String::from_utf8_lossy(line);
+      // The match text is the §3 message field (§5/§7/§12 scoping): the
+      // borrowed parse must run first, the criteria judge only its message
+      // bytes (lossy, borrowed when valid). A pinned row bypasses every
+      // mechanism (§12).
+      let parts = crate::parser::parse_parts(model.format(), line);
+      let text = String::from_utf8_lossy(parts.message);
       let pinned = self.pinned(&text, line_no);
-      // Text filters run on the raw line text first (stage 2): a row that no
-      // active filter selects (and no pin holds) skips the borrowed parse —
-      // the level and category fields it would need are never read. A pinned
-      // row bypasses every mechanism (§12).
+      // A row that no active filter selects (and no pin holds) skips the
+      // category/level checks — the interned category it would need is read
+      // from the same parse above.
       if !pinned && !self.matches_any_filter(&text, line_no) {
         return;
       }
-      let parts = crate::parser::parse_parts(model.format(), line);
       // Intern-table semantics: a missing category is the `uncategorized`
       // constant (§3); the lossy text is what the intern table would hold.
       let category = String::from_utf8_lossy(
@@ -474,10 +475,11 @@ impl Visibility {
     let count = model.line_count() as usize;
     for i in 0..count {
       let Some(row) = model.parsed_row(i) else { break };
-      let text = model.line_text(i);
-      let pinned = self.pinned(&text, row.line_no);
+      // §5/§7/§12 scoping: criteria judge the parsed message only.
+      let text = row.message.as_str();
+      let pinned = self.pinned(text, row.line_no);
       if !pinned
-        && !(self.matches_any_filter(&text, row.line_no)
+        && !(self.matches_any_filter(text, row.line_no)
           && self.category_allowed_reference(&model.category_text(row.category_id)))
       {
         continue;
@@ -684,13 +686,52 @@ mod tests {
   }
 
   #[test]
-  fn filters_match_the_full_raw_line() {
+  fn filters_and_pins_match_only_the_message_field() {
     let model = mixed_model();
-    // "LOG_WRN" exists only in the raw line 4, not in its message text.
+    // Patterns living only in the timestamp ("10:00:03", line 4), the
+    // category ("app/net"), or the level ("LOG_WRN") are not part of the
+    // message, and a pattern spanning the level->message boundary
+    // ("LOG_ERR database") no longer matches the raw line either
+    // (§5/§7/§8/§12 scoping): an active filter matching nothing shows
+    // nothing.
+    for pattern in ["LOG_WRN", "10:00:03", "app/net", "LOG_ERR database"] {
+      let mut vis = all_categories(&model);
+      vis.add_filter(Matcher::plain(pattern));
+      assert!(
+        vis.visible_lines(&model).is_empty(),
+        "filter {pattern} matched outside the message field"
+      );
+    }
+    // A pattern inside the message still matches (line 1: "database failed").
     let mut vis = all_categories(&model);
-    vis.add_filter(Matcher::plain("LOG_WRN"));
-    assert_eq!(vis.visible_lines(&model), vec![4]);
-    // Line-number criteria select exactly one line.
+    vis.add_filter(Matcher::plain("database"));
+    assert_eq!(vis.visible_lines(&model), vec![1]);
+    // Degenerate edge: line 5 has no category/level, so its message is the
+    // trailing text and it still matches there.
+    let mut vis = all_categories(&model);
+    vis.add_filter(Matcher::plain("standalone"));
+    assert_eq!(vis.visible_lines(&model), vec![5]);
+    // Pins share the scope (§12): observe line 1 through the pin-override
+    // path (level off, category off, filter holds the row hidden).
+    let setup = |mut vis: Visibility, model: &FileModel| {
+      vis.add_filter(Matcher::plain("database"));
+      vis.set_level_enabled(Level::Error, false);
+      vis.set_category_enabled("app/main", false);
+      assert!(vis.visible_lines(model).is_empty());
+      vis
+    };
+    for pattern in ["LOG_ERR", "10:00:00", "app/main", "LOG_ERR database"] {
+      let mut vis = setup(all_categories(&model), &model);
+      vis.add_pin(Matcher::plain(pattern));
+      assert!(
+        vis.visible_lines(&model).is_empty(),
+        "pin {pattern} matched outside the message field"
+      );
+    }
+    let mut vis = setup(all_categories(&model), &model);
+    vis.add_pin(Matcher::plain("database"));
+    assert_eq!(vis.visible_lines(&model), vec![1]);
+    // Line-number criteria are unaffected (they never read the text).
     let mut vis = all_categories(&model);
     vis.add_filter(Matcher::line_no(5));
     assert_eq!(vis.visible_lines(&model), vec![5]);
