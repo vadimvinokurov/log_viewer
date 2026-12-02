@@ -5,7 +5,7 @@
 import { commands } from "./bindings";
 import type { FilterItem, FilterMode } from "./filtersTab";
 import { type HighlightItem } from "./highlights";
-import type { LoadInfo, SearchMatches, VisibilityState } from "./state";
+import type { LoadInfo, SearchMatches, TimeRangeItem, VisibilityState } from "./state";
 
 /** Raw IPC contracts, exactly as the backend returns them
  *  (fixed RAW IPC contracts). */
@@ -26,6 +26,13 @@ export interface RawIpc {
   clearPins(): Promise<null>;
   /** §13 rmf: removes every filter (the command-line :rmf). */
   clearFilters(): Promise<null>;
+  /** §7 time ranges (design 2026-12-03): raw = the flexible time operand
+   *  (the parser lives in core; the UI never renormalizes the text). */
+  addTimeRange(raw: string): Promise<null>;
+  setTimeRangeEnabled(id: number, on: boolean): Promise<null>;
+  removeTimeRange(id: number): Promise<null>;
+  /** §7 rmt: removes every time range (the command-line :rmt). */
+  clearTimeRanges(): Promise<null>;
   /** §11 level toggle; level = lowercase long name (backend validates). */
   setLevelEnabled(level: string, on: boolean): Promise<null>;
   /** Categories panel (rhl.2); path = full category path ("app/main/db"). */
@@ -101,6 +108,11 @@ export interface IpcClient {
   removePin(id: number): Promise<null>;
   clearPins(): Promise<null>;
   clearFilters(): Promise<null>;
+  /** §7 time-range RPC (design 2026-12-03); symmetric with the filters. */
+  addTimeRange(raw: string): Promise<null>;
+  setTimeRangeEnabled(id: number, on: boolean): Promise<null>;
+  removeTimeRange(id: number): Promise<null>;
+  clearTimeRanges(): Promise<null>;
   setLevelEnabled(level: string, on: boolean): Promise<null>;
   setCategoryEnabled(path: string, on: boolean): Promise<null>;
   setCategoriesBulk(disable: string[], enable: string[]): Promise<null>;
@@ -176,6 +188,13 @@ function toHighlightItem(raw: {
     colorIndex: raw.color_index,
     overrideColor: raw.override_color ?? null,
   };
+}
+
+/** §7 time-range entry of the snapshot (design 2026-12-03): the values pass
+ *  through VERBATIM (the canonical command string keeps its ":t " prefix;
+ *  the ids are 0-based like the filters'); normalization owns the copy. */
+function toTimeRangeItem(raw: { id: number; command: string; enabled: boolean }): TimeRangeItem {
+  return { id: raw.id, command: raw.command, enabled: raw.enabled };
 }
 
 /** UTF-8 byte-width of one JS string unit (lone surrogates cannot occur in
@@ -269,6 +288,7 @@ function fromSnapshot(raw: {
     color_index: number;
     override_color?: string | null;
   }[];
+  time_ranges: { id: number; command: string; enabled: boolean }[];
 }): VisibilityState {
   return {
     visibleCount: raw.visible_count,
@@ -276,6 +296,7 @@ function fromSnapshot(raw: {
     filters: raw.filters.map(toFilterItem),
     pins: raw.pins.map(toFilterItem),
     highlights: raw.highlights.map(toHighlightItem),
+    timeRanges: raw.time_ranges.map(toTimeRangeItem),
     categoriesEnabled: [...raw.categories_enabled],
   };
 }
@@ -380,6 +401,18 @@ export const realIpc: RawIpc = {
   async clearFilters() {
     return commands.clearFilters();
   },
+  async addTimeRange(raw: string) {
+    return commands.addTimeRange(raw);
+  },
+  async setTimeRangeEnabled(id: number, on: boolean) {
+    return commands.setTimeRangeEnabled(id, on);
+  },
+  async removeTimeRange(id: number) {
+    return commands.removeTimeRange(id);
+  },
+  async clearTimeRanges() {
+    return commands.clearTimeRanges();
+  },
   async setLevelEnabled(level: string, on: boolean) {
     return commands.setLevelEnabled(level, on);
   },
@@ -457,6 +490,10 @@ export function ipc(): IpcClient {
     removePin: (id: number) => source.removePin(id),
     clearPins: () => source.clearPins(),
     clearFilters: () => source.clearFilters(),
+    addTimeRange: (raw: string) => source.addTimeRange(raw),
+    setTimeRangeEnabled: (id: number, on: boolean) => source.setTimeRangeEnabled(id, on),
+    removeTimeRange: (id: number) => source.removeTimeRange(id),
+    clearTimeRanges: () => source.clearTimeRanges(),
     setLevelEnabled: (level: string, on: boolean) => source.setLevelEnabled(level, on),
     setCategoryEnabled: (path: string, on: boolean) => source.setCategoryEnabled(path, on),
     setCategoriesBulk: (disable: string[], enable: string[]) =>

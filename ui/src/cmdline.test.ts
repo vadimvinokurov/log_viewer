@@ -124,6 +124,46 @@ describe("resolveCommand registry (§13.1)", () => {
     });
   });
 
+  // Time ranges (design 2026-12-03, §7): :t carries the flexible time
+  // operand VERBATIM — parsing/normalizing lives in core, never in the UI.
+  it("maps :t to the time area with the raw operand verbatim and mode timerange", () => {
+    expect(parseCommand(":t 10.10.10 - 10.10.12")).toEqual({
+      name: "t",
+      arg: "10.10.10 - 10.10.12",
+    });
+    expect(resolveCommand(":t 10.10.10 - 10.10.12", 100)).toEqual({
+      ok: true,
+      command: { kind: "add", area: "time", mode: "timerange", pattern: "10.10.10 - 10.10.12" },
+    });
+    // Open-ended operands ride the same single command unchanged.
+    expect(resolveCommand(":t start–10:11:59.999", 100)).toEqual({
+      ok: true,
+      command: { kind: "add", area: "time", mode: "timerange", pattern: "start–10:11:59.999" },
+    });
+  });
+
+  it("rmt clears the time area wholesale and accepts no arguments", () => {
+    expect(resolveCommand(":rmt", 100)).toEqual({
+      ok: true,
+      command: { kind: "clear", area: "time" },
+    });
+    expect(resolveCommand("rmt oops", 100)).toEqual({
+      ok: false,
+      error: "Error: rmt takes no arguments",
+    });
+  });
+
+  it("a missing operand after :t is the usage error, not a wire call", () => {
+    expect(resolveCommand(":t", 100)).toEqual({
+      ok: false,
+      error: "Error: t requires a pattern",
+    });
+    expect(resolveCommand(":t   ", 100)).toEqual({
+      ok: false,
+      error: "Error: t requires a pattern",
+    });
+  });
+
   it("a non-command (empty / bare ':') resolves to the noop marker", () => {
     expect(resolveCommand("", 100)).toEqual({ ok: false, error: null, noop: true });
     expect(resolveCommand(":", 100)).toEqual({ ok: false, error: null, noop: true });

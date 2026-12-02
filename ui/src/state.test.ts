@@ -8,6 +8,7 @@ import {
   formatBytes,
   initialPanelState,
   levelBarState,
+  PANEL_TABS,
   type AppState,
   type VisibilityState,
   initialAppState,
@@ -62,6 +63,7 @@ export function snapshot(overrides: Partial<VisibilityState> = {}): VisibilitySt
     filters: [{ id: 0, mode: "plain", pattern: "timeout", enabled: true }],
     pins: [],
     highlights: [],
+    timeRanges: [],
     categoriesEnabled: ["app/db"],
     ...overrides,
   };
@@ -254,6 +256,15 @@ describe("visibility state (§7, dsq.3)", () => {
     expect(s1.selection.selected).toEqual([4]);
   });
 
+  it("the visibility snapshot carries the time-range list verbatim (design 2026-12-03)", () => {
+    const ranges = [{ id: 0, command: ":t 10:10:00.000–10:10:59.999", enabled: true }];
+    const s = appReducer(initialAppState(), {
+      kind: "visibility",
+      snapshot: snapshot({ timeRanges: ranges }),
+    });
+    expect(s.visibility?.timeRanges).toEqual(ranges);
+  });
+
   it("load-success resets visibility and bumps the file epoch", () => {
     const s0 = appReducer(initialAppState(), { kind: "visibility", snapshot: snapshot() });
     const s1 = appReducer(s0, { kind: "load-request", path: "/next.txt" });
@@ -347,6 +358,12 @@ describe("side panel slice (rhl.2, §10.1)", () => {
   it("panel-tab switches the active tab", () => {
     const s = appReducer(initialAppState(), { kind: "panel-tab", tab: "filters" });
     expect(s.panel.tab).toBe("filters");
+  });
+
+  it("'time' joins PANEL_TABS and the panel-tab event accepts it (design 2026-12-03)", () => {
+    expect(PANEL_TABS).toContain("time");
+    const s = appReducer(initialAppState(), { kind: "panel-tab", tab: "time" });
+    expect(s.panel.tab).toBe("time");
   });
 
   it("panel-width clamps into the 180-480 px band (splitter drag bounds)", () => {

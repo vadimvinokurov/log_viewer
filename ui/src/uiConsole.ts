@@ -427,6 +427,7 @@ export class UiConsole {
             filters: v.filters.map((i) => ({ ...i })),
             pins: v.pins.map((i) => ({ ...i })),
             highlights: v.highlights.map((i) => ({ ...i })),
+            timeRanges: v.timeRanges.map((i) => ({ ...i })),
             categoriesEnabled: [...v.categoriesEnabled],
           }
         : null,
@@ -773,6 +774,21 @@ export class UiConsole {
   removePin = (id: number): Promise<ConsoleSnapshot> =>
     this.mutateVisibility(() => ipc().removePin(id));
 
+  /** §7 time-range RPC (design 2026-12-03) — symmetric with the filter
+   *  console methods (addFilter/toggleFilter/removeFilter + mutateVisibility);
+   *  `raw` is the flexible time operand forwarded VERBATIM (parsing and
+   *  renormalizing live in core, never here). */
+  addTimeRange = (raw: string): Promise<ConsoleSnapshot> =>
+    this.mutateVisibility(() => ipc().addTimeRange(raw));
+  toggleTimeRange = (id: number, on: boolean): Promise<ConsoleSnapshot> =>
+    this.mutateVisibility(() => ipc().setTimeRangeEnabled(id, on));
+  removeTimeRange = (id: number): Promise<ConsoleSnapshot> =>
+    this.mutateVisibility(() => ipc().removeTimeRange(id));
+
+  /** §7 :rmt equivalent — clears every time range with one refetch. */
+  clearAllTimeRanges = (): Promise<ConsoleSnapshot> =>
+    this.mutateVisibility(() => ipc().clearTimeRanges());
+
   /** The selected indexes' 1-based line numbers against the CURRENT visible
    *  sequence, ascending (1-row probes; unresolvable indexes drop out). */
   private resolveSelectionLines = async (): Promise<number[]> => {
@@ -1026,7 +1042,15 @@ export class UiConsole {
           ? this.clearAllFilters()
           : command.area === "highlights"
             ? this.clearAllHighlights()
-            : this.clearAllPins();
+            : command.area === "pins"
+              ? this.clearAllPins()
+              : this.clearAllTimeRanges();
+      }
+      // §7 (design 2026-12-03): the time area dispatches on the AREA — the
+      // mode field is "timerange" but unused here; the pattern (the flexible
+      // time operand) goes to core VERBATIM.
+      if (command.area === "time") {
+        return this.addTimeRange(command.pattern);
       }
       return command.area === "filters"
         ? this.addFilter(command.mode, command.pattern)

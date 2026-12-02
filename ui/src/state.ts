@@ -54,6 +54,12 @@ export interface VisibilityLevel {
   count: number;
 }
 
+/** One §7 time-range entry of the visibility snapshot (camelCase, §7; ids
+ *  are 0-based, the filters/pins convention). `command` is the canonical
+ *  display WITH the ":t " prefix — the UI never parses or renormalizes the
+ *  time text (FR2 lives once, in core). */
+export type TimeRangeItem = { id: number; command: string; enabled: boolean };
+
 /**
  * Normalized visibility snapshot (fixed RAW IPC contract;
  * normalization happens only in ipcClient.ts). Filters/pins reuse the
@@ -66,6 +72,8 @@ export interface VisibilityState {
   pins: FilterItem[];
   /** §9 highlight rules (exx.2); they SURVIVE reload (§2.1, unlike pins). */
   highlights: HighlightItem[];
+  /** §7 time ranges (design 2026-12-03) */
+  timeRanges: TimeRangeItem[];
   categoriesEnabled: string[];
 }
 
@@ -173,9 +181,17 @@ export type AppEvent =
   | { kind: "column-reset"; key: ColumnKey }
   | { kind: "column-load"; widths: ColumnWidths };
 
-/** §10.1 panel tabs, in the designed order (docs/UI_DESIGN.html). */
-export type PanelTab = "categories" | "filters" | "highlights" | "pinned";
-export const PANEL_TABS: readonly PanelTab[] = ["categories", "filters", "highlights", "pinned"];
+/** §10.1 panel tabs, in the designed order (docs/UI_DESIGN.html); "time"
+ *  joins them for the §7 time-ranges tab (design 2026-12-03, Task 5 mounts
+ *  the content). */
+export type PanelTab = "categories" | "filters" | "highlights" | "pinned" | "time";
+export const PANEL_TABS: readonly PanelTab[] = [
+  "categories",
+  "filters",
+  "highlights",
+  "pinned",
+  "time",
+];
 
 export interface PanelState {
   open: boolean;

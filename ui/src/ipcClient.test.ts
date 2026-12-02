@@ -24,7 +24,7 @@ const RAW_SNAPSHOT = {
     { id: 1, mode: "regex", pattern: "^retry", enabled: false },
   ],
   pins: [{ id: 0, mode: "lineno", pattern: "12034", enabled: true }],
-  time_ranges: [],
+  time_ranges: [{ id: 1, command: ":t 10:10:00.000–10:10:59.999", enabled: true }],
   categories_enabled: ["app/main/db", "app"],
   highlights: [
     { id: 0, mode: "plain", pattern: "timeout", enabled: true, color_index: 0, override_color: null },
@@ -362,6 +362,63 @@ describe("mutation pass-through", () => {
   });
 });
 
+describe("time-range snapshot normalization (design 2026-12-03)", () => {
+  it("maps the RAW time_ranges entries into the camelCase timeRanges list, unchanged values", async () => {
+    installStub({ ...emptyRaw(), visibilitySnapshot: async () => RAW_SNAPSHOT });
+    const snap = await ipc().visibilitySnapshot();
+    // id/command/enabled pass through VERBATIM (the UI never parses or
+    // renormalizes the time text; the command carries the ":t " prefix;
+    // ids are 0-based per the filters/pins convention).
+    expect(snap.timeRanges).toEqual([
+      { id: 1, command: ":t 10:10:00.000–10:10:59.999", enabled: true },
+    ]);
+  });
+
+  it("the transition frame's embedded snapshot carries the time ranges too", async () => {
+    installStub({
+      ...emptyRaw(),
+      transitionFrame: async () => ({ snapshot: RAW_SNAPSHOT, window: null }),
+    });
+    const frame = await ipc().transitionFrame({
+      first: null,
+      pivot: null,
+      viewport_rows: 20,
+      overscan_rows: 150,
+      selected_lines: [],
+    });
+    expect(frame.snapshot.timeRanges).toHaveLength(1);
+    expect(frame.snapshot.timeRanges[0]?.command).toBe(":t 10:10:00.000–10:10:59.999");
+  });
+});
+
+describe("time-range mutation pass-through (design 2026-12-03)", () => {
+  it("forwards the four RAW time-range commands unchanged to the stub", async () => {
+    const calls: { fn: string; args: unknown[] }[] = [];
+    const rec = (fn: string) => async (...args: unknown[]) => {
+      calls.push({ fn, args });
+      return null;
+    };
+    installStub({
+      ...emptyRaw(),
+      addTimeRange: (raw) => rec("addTimeRange")(raw),
+      setTimeRangeEnabled: (id, on) => rec("setTimeRangeEnabled")(id, on),
+      removeTimeRange: (id) => rec("removeTimeRange")(id),
+      clearTimeRanges: () => rec("clearTimeRanges")(),
+    });
+    const client = ipc();
+    await expect(client.addTimeRange("10.30.10 - 10.35.12")).resolves.toBeNull();
+    await expect(client.setTimeRangeEnabled(0, false)).resolves.toBeNull();
+    await expect(client.removeTimeRange(2)).resolves.toBeNull();
+    await expect(client.clearTimeRanges()).resolves.toBeNull();
+    expect(calls).toEqual([
+      { fn: "addTimeRange", args: ["10.30.10 - 10.35.12"] },
+      { fn: "setTimeRangeEnabled", args: [0, false] },
+      { fn: "removeTimeRange", args: [2] },
+      { fn: "clearTimeRanges", args: [] },
+    ]);
+  });
+});
+
 /** §10.2 FHP raw no-ops (no FHP flow in this file's cases). */
 const fhpNoops = () => ({
   fhpPresetsDir: async () => "",
@@ -387,6 +444,10 @@ function emptyRaw(): RawIpc {
     removePin: async () => null,
     clearPins: async () => null,
     clearFilters: async () => null,
+    addTimeRange: async () => null,
+    setTimeRangeEnabled: async () => null,
+    removeTimeRange: async () => null,
+    clearTimeRanges: async () => null,
     setLevelEnabled: async () => null,
     setCategoryEnabled: async () => null,
     setCategoriesBulk: async () => null,

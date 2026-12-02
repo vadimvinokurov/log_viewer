@@ -14,13 +14,16 @@
 import type { FilterMode } from "./filtersTab";
 
 /** §13.1 registry: the pattern commands carry the match mode (§5/§6), the
- *  number commands are lineno rules on the 1-based line number. */
-export type CommandArea = "filters" | "highlights" | "pins";
+ *  number commands are lineno rules on the 1-based line number. The
+ *  time-range commands (`:t`/`:rmt`, design 2026-12-03) join with the
+ *  dedicated "timerange" mode — the flexible time operand is NOT parsed or
+ *  renormalized here; it travels to core verbatim (FR2 lives once, in core). */
+export type CommandArea = "filters" | "highlights" | "pins" | "time";
 
 /** A validated command: one wire action of the console (atomicity by
  *  construction — every §13.1 command is exactly one backend call). */
 export type CliCommand =
-  | { kind: "add"; area: CommandArea; mode: FilterMode; pattern: string }
+  | { kind: "add"; area: CommandArea; mode: FilterMode | "timerange"; pattern: string }
   | { kind: "clear"; area: CommandArea }
   // Non-§13.1 extension (owner decision, design doc 2026-11-25): the manual
   // update check entry point — a no-argument command wired to the console's
@@ -61,7 +64,7 @@ const noArgsError = (name: string): string => `Error: ${name} takes no arguments
 
 /** The §13.1 registry: name → action (pattern commands) and the wholesale
  *  clears (they accept no arguments — §13.1 "no other functions"). */
-type PatternSpec = { area: CommandArea; mode: FilterMode };
+type PatternSpec = { area: CommandArea; mode: FilterMode | "timerange" };
 
 const PATTERN_COMMANDS: ReadonlyMap<string, PatternSpec> = new Map([
   ["f", { area: "filters", mode: "plain" }],
@@ -73,6 +76,9 @@ const PATTERN_COMMANDS: ReadonlyMap<string, PatternSpec> = new Map([
   ["p", { area: "pins", mode: "plain" }],
   ["pr", { area: "pins", mode: "regex" }],
   ["ps", { area: "pins", mode: "simple" }],
+  // §7 time range (design 2026-12-03): one pattern command + one wholesale
+  // clear; the pattern is the flexible time operand, forwarded verbatim.
+  ["t", { area: "time", mode: "timerange" }],
 ]);
 
 const NUMBER_COMMANDS: ReadonlyMap<string, CommandArea> = new Map([
@@ -85,6 +91,7 @@ const CLEAR_COMMANDS: ReadonlyMap<string, CommandArea> = new Map([
   ["rmf", "filters"],
   ["rmh", "highlights"],
   ["rmp", "pins"],
+  ["rmt", "time"],
 ]);
 
 /** The one system command (owner decision, design doc 2026-11-25): the

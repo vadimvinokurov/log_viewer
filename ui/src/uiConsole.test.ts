@@ -36,6 +36,18 @@ const fhpNoops = (): Pick<
   fhpApply: async () => null,
 });
 
+/** The four §7 time-range raw methods, no-op defaults (design 2026-12-03);
+ *  the time-range describes swap the stateful ones. */
+const timeRangeNoops = (): Pick<
+  RawIpc,
+  "addTimeRange" | "setTimeRangeEnabled" | "removeTimeRange" | "clearTimeRanges"
+> => ({
+  addTimeRange: async () => null,
+  setTimeRangeEnabled: async () => null,
+  removeTimeRange: async () => null,
+  clearTimeRanges: async () => null,
+});
+
 
 /** RAW stub mirroring the contract shapes with an in-memory visibility model. */
 function visibilityStub(options: { failMutation?: string } = {}): RawIpc {
@@ -70,6 +82,7 @@ function visibilityStub(options: { failMutation?: string } = {}): RawIpc {
   return {
     ...highlightNoops(),
     ...fhpNoops(),
+    ...timeRangeNoops(),
     transitionFrame: async () => { throw new Error("not used in this test"); },
     pickFile: async () => null,
     loadFile: async () => ({
@@ -226,6 +239,7 @@ function sequenceStub(options: { failMutation?: string } = {}): SequenceStub {
   return {
     ...highlightNoops(),
     ...fhpNoops(),
+    ...timeRangeNoops(),
     transitionFrame: async () => { throw new Error("not used in this test"); },
     pickFile: async () => null,
     loadFile: async () => ({
@@ -586,6 +600,7 @@ function categoryStub() {
   } = {
     ...highlightNoops(),
     ...fhpNoops(),
+    ...timeRangeNoops(),
     pickFile: async () => null,
     loadFile: async () => ({
       format: "plain", line_count: 100, size_bytes: 883,
@@ -691,6 +706,7 @@ describe("transition console flow (spec 2026-12-01-transition-frame)", () => {
     return {
       ...highlightNoops(),
     ...fhpNoops(),
+    ...timeRangeNoops(),
       pickFile: async () => null,
       loadFile: async () => {
         throw new Error("not used in this test");
@@ -1000,6 +1016,7 @@ function searchStub(): SearchStub {
   return {
     ...highlightNoops(),
     ...fhpNoops(),
+    ...timeRangeNoops(),
     pickFile: async () => null,
     loadFile: async () => ({
       format: "plain", line_count: LINE_COUNT, size_bytes: 883, categories: [], levels: [], load_ms: 1,
@@ -1374,6 +1391,7 @@ function deferredSearchStub(): DeferredSearchStub {
   return {
     ...highlightNoops(),
     ...fhpNoops(),
+    ...timeRangeNoops(),
     pickFile: async () => null,
     loadFile: async () => ({
       format: "plain", line_count: LINE_COUNT, size_bytes: 883, categories: [], levels: [], load_ms: 1,
@@ -1572,6 +1590,7 @@ function categoryBurstStub(): BurstStub {
   return {
     ...highlightNoops(),
     ...fhpNoops(),
+    ...timeRangeNoops(),
     pickFile: async () => null,
     loadFile: async () => ({
       format: "plain", line_count: 10, size_bytes: 883,
@@ -1715,6 +1734,7 @@ describe("pin selection actions (q1f.1, §12)", () => {
       snapshotCalls: () => snapshots,
       ...highlightNoops(),
       ...fhpNoops(),
+      ...timeRangeNoops(),
       pickFile: async () => null,
       loadFile: async () => ({
         format: "plain", line_count: LINE_COUNT, size_bytes: 883, categories: [], levels: [], load_ms: 1,
@@ -2008,6 +2028,7 @@ function loadStub(options: {
   });
   return {
     ...fhpNoops(),
+    ...timeRangeNoops(),
     pickFile: async () => null,
     loadFile: async () => ({
       format: "plain", line_count: 42, size_bytes: 883,
@@ -2149,6 +2170,7 @@ describe("console command line (bead 7rf.1, §13/§13.1)", () => {
     let getCalls = 0;
     return {
       ...fhpNoops(),
+      ...timeRangeNoops(),
       addFilterCalls: () => added.filters,
       addPinCalls: () => added.pins,
       addHighlightCalls: () => added.highlights,
@@ -2387,6 +2409,7 @@ describe("persistent command history (bead 7rf.2, §13.2)", () => {
     let getCalls = 0;
     return {
       ...fhpNoops(),
+      ...timeRangeNoops(),
       pickFile: async () => null,
       loadFile: async () => ({
         format: "plain", line_count: 12, size_bytes: 883, categories: [], levels: [], load_ms: 1,
@@ -2543,6 +2566,7 @@ describe("console command line live-round (bead 7rf.1, §13.1 branches + error l
     const added: { mode: string; pattern: string }[] = [];
     return {
       ...fhpNoops(),
+      ...timeRangeNoops(),
       addFilterCalls: () => added,
       pickFile: async () => null,
       loadFile: async () => ({
@@ -2656,6 +2680,7 @@ describe("last open dir persistence (bead vk9.2, §2/§15)", () => {
     const setCalls: string[] = [];
     return {
       ...fhpNoops(),
+      ...timeRangeNoops(),
       pickFile: async () => null,
       loadFile: async () => {
         if (options.failLoad) throw new Error("load failed");
@@ -2980,6 +3005,7 @@ describe("column-widths persistence (design 2026-11-25-column-resize)", () => {
     const calls: (number[] | null)[] = [];
     return {
       ...fhpNoops(),
+      ...timeRangeNoops(),
       pickFile: async () => null,
       loadFile: async () => ({
         format: "plain", line_count: 12, size_bytes: 883, categories: [], levels: [], load_ms: 1,
@@ -3253,5 +3279,146 @@ describe("FHP presets (§10.2)", () => {
     expect(snap.error ?? "").toContain("FHP load failed");
     expect(applied).toHaveLength(0);
     expect(snap.visibility?.filters.map((f) => f.pattern)).toEqual(["keep"]);
+  });
+});
+
+// ------------------------------------------------- time ranges (§7)
+
+describe("console time-range actions (§7, design 2026-12-03)", () => {
+  beforeEach(() => {
+    delete (window as unknown as Record<string, unknown>).__ipcStub;
+  });
+
+  /** RAW stub with an in-memory time-range model and a call log (the same
+   *  shape as the cmdStub above): the raw operand arrives verbatim over the
+   *  wire (parsing lives in core), the snapshot's `command` carries the
+   *  ":t " prefix (the backend's DTO contract) and the ids are the 0-based
+   *  positions (the filters/pins convention). */
+  interface TrStub extends RawIpc {
+    addTimeRangeCalls(): string[];
+    setTimeRangeEnabledCalls(): { id: number; on: boolean }[];
+    removeTimeRangeCalls(): number[];
+    clearTimeRangesCalls(): number;
+  }
+
+  function trStub(): TrStub {
+    const ranges: { id: number; command: string; enabled: boolean }[] = [];
+    const added: string[] = [];
+    const toggled: { id: number; on: boolean }[] = [];
+    const removed: number[] = [];
+    let cleared = 0;
+    const snapshot = () => ({
+      visible_count: 12,
+      levels: ["critical", "error", "warning", "msg", "debug", "trace"].map((level) => ({
+        level, enabled: true, count: 2,
+      })),
+      filters: [],
+      pins: [],
+      highlights: [],
+      time_ranges: ranges.map((r, id) => ({ ...r, id })),
+      categories_enabled: ["app/db"],
+    });
+    return {
+      addTimeRangeCalls: () => added,
+      setTimeRangeEnabledCalls: () => toggled,
+      removeTimeRangeCalls: () => removed,
+      clearTimeRangesCalls: () => cleared,
+      ...highlightNoops(),
+      ...fhpNoops(),
+      pickFile: async () => null,
+      loadFile: async () => ({
+        format: "plain", line_count: 12, size_bytes: 883, categories: [], levels: [], load_ms: 1,
+      }),
+      getRows: async () => [],
+      addFilter: async () => null,
+      setFilterEnabled: async () => null,
+      removeFilter: async () => null,
+      addPin: async () => null,
+      setPinEnabled: async () => null,
+      removePin: async () => null,
+      clearPins: async () => null,
+      clearFilters: async () => null,
+      addTimeRange: async (raw: string) => {
+        added.push(raw);
+        ranges.push({ id: 0, command: ":t " + raw, enabled: true });
+        return null;
+      },
+      setTimeRangeEnabled: async (id: number, on: boolean) => {
+        toggled.push({ id, on });
+        const range = ranges[id];
+        if (!range) throw new Error("no such time range");
+        range.enabled = on;
+        return null;
+      },
+      removeTimeRange: async (id: number) => {
+        removed.push(id);
+        if (!ranges[id]) throw new Error("no such time range");
+        ranges.splice(id, 1);
+        return null;
+      },
+      clearTimeRanges: async () => {
+        cleared += 1;
+        ranges.length = 0;
+        return null;
+      },
+      setLevelEnabled: async () => null,
+      setCategoryEnabled: async () => null,
+      setCategoriesBulk: async () => null,
+      searchVisible: async () => ({ total: 0, positions: [] }),
+      visibilitySnapshot: async () => snapshot(),
+      transitionFrame: async () => { throw new Error("not used in this test"); },
+    };
+  }
+
+  async function loaded(): Promise<{ console_: Console; stub: TrStub }> {
+    const stub = trStub();
+    const { console_ } = await freshConsole(stub);
+    await console_.load("/tmp/log.txt");
+    return { console_, stub };
+  }
+
+  it("addTimeRange forwards the raw operand verbatim and exposes the snapshot list", async () => {
+    const { console_, stub } = await loaded();
+    const snap = await console_.addTimeRange("10:10:00.000–10:10:59.999");
+    expect(stub.addTimeRangeCalls()).toEqual(["10:10:00.000–10:10:59.999"]);
+    expect(snap.visibility?.timeRanges).toEqual([
+      { id: 0, command: ":t 10:10:00.000–10:10:59.999", enabled: true },
+    ]);
+    expect(snap.error).toBeNull();
+  });
+
+  it("toggle/remove flow through the console RPC (set + remove)", async () => {
+    const { console_, stub } = await loaded();
+    await console_.addTimeRange("9:00-10:00");
+    await console_.addTimeRange("EOF–10:11:59.999");
+    let snap = await console_.toggleTimeRange(1, false);
+    expect(stub.setTimeRangeEnabledCalls()).toEqual([{ id: 1, on: false }]);
+    expect(snap.visibility?.timeRanges.map((r) => r.enabled)).toEqual([true, false]);
+    snap = await console_.removeTimeRange(0);
+    expect(stub.removeTimeRangeCalls()).toEqual([0]);
+    expect(snap.visibility?.timeRanges.map((r) => r.command)).toEqual([
+      ":t EOF–10:11:59.999",
+    ]);
+  });
+
+  it(":t dispatches by the time area with the operand verbatim, :rmt clears wholesale", async () => {
+    const { console_, stub } = await loaded();
+    await console_.executeCommand(":t 10.10.10 - 10.10.12");
+    expect(stub.addTimeRangeCalls()).toEqual(["10.10.10 - 10.10.12"]);
+    expect(console_.getSnapshot().visibility?.timeRanges).toEqual([
+      { id: 0, command: ":t 10.10.10 - 10.10.12", enabled: true },
+    ]);
+    await console_.executeCommand(":rmt");
+    expect(stub.clearTimeRangesCalls()).toBe(1);
+    expect(console_.getSnapshot().visibility?.timeRanges).toEqual([]);
+  });
+
+  it("an empty operand after :t surfaces the usage error and makes NO wire call", async () => {
+    const { console_, stub } = await loaded();
+    const snap = await console_.executeCommand(":t");
+    expect(snap.error).toBe("Error: t requires a pattern");
+    expect(stub.addTimeRangeCalls()).toEqual([]);
+    expect(stub.clearTimeRangesCalls()).toBe(0);
+    expect(snap.visibility?.timeRanges).toEqual([]);
   });
 });

@@ -105,6 +105,10 @@ function scenarioStub(): Scenario {
     probesSinceMutate: () => probes,
     stub: {
       ...fhpNoops(),
+      addTimeRange: async () => null,
+      setTimeRangeEnabled: async () => null,
+      removeTimeRange: async () => null,
+      clearTimeRanges: async () => null,
       pickFile: async () => null,
       loadFile: async () => ({
         format: "plain",
