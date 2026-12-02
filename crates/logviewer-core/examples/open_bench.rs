@@ -54,6 +54,14 @@ fn main() {
     model.interned_times(),
     model.interned_categories()
   );
+  // The cx4.3 visibility cache: per-level + per-leaf line bitsets built
+  // during the load pass (one line_count/8 bitset per level and per
+  // distinct category — toggles recompute from these with no rescan).
+  let _ = writeln!(
+    out,
+    "visibility_bits_bytes={:.2} (GiB / cache)",
+    model.visibility_cache_bytes() as f64 / (1 << 30) as f64
+  );
   // Load-peak diagnostics (peak-so-far is monotonic, so this reads the RSS
   // the load itself consumed before the measured ops disturb the picture).
   let _ = writeln!(
