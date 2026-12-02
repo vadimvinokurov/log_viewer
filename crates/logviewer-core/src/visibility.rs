@@ -492,13 +492,15 @@ impl Visibility {
         self.pin_bits[idx] = Some(bs);
       }
     }
-    // Pending time-range bitsets (FR1): ONE walk over the parsed rows
-    // builds every pending slot — membership is per-row time-of-day, not a
-    // matcher verdict, so the walk goes through `parsed_row`, resolving each
-    // row's ms through the shared id-keyed `TimeMsCache` (`None` =
-    // unparseable time text — the row is inside no range). Same amortization
-    // story as the matcher pass above: one pass per added range (or per
-    // invalidated generation), no re-walk on a pure toggle.
+    // Pending time-range bitsets (FR1): ONE chunked walk over the parsed
+    // rows builds every pending slot — membership is per-row time-of-day,
+    // not a matcher verdict, so the walk works on parsed ids through
+    // `rows_window` pages (one window Vec + one pair of intern locks per
+    // chunk, not per row) and resolves each row's ms through the shared
+    // id-keyed `TimeMsCache` (`None` = unparseable time text — the row is
+    // inside no range). Same amortization story as the matcher pass above:
+    // one pass per added range (or per invalidated generation), no re-walk
+    // on a pure toggle.
     let mut pending: Vec<(usize, TimeRange, LineBitset)> = self
       .time_ranges
       .iter()
@@ -507,16 +509,7 @@ impl Visibility {
       .map(|(idx, c)| (idx, c.range, LineBitset::new()))
       .collect();
     if !pending.is_empty() {
-      let mut time_cache = TimeMsCache::new(model);
-      for i in 0..model.line_count() as usize {
-        let Some(row) = model.parsed_row(i) else { break };
-        let Some(ms) = time_cache.ms_of(row.time_id) else { continue };
-        for (_, range, bs) in pending.iter_mut() {
-          if range.contains(ms) {
-            bs.set_bit(row.line_no as usize - 1);
-          }
-        }
-      }
+      build_time_bits(model, &mut pending, TIME_BITS_CHUNK);
     }
     for (idx, _, bs) in pending {
       self.time_bits[idx] = Some(bs);
@@ -735,6 +728,43 @@ impl<'m> CategoryIndex<'m> {
 /// inside no range.
 fn time_ms_of_text(text: &str) -> Option<MsOfDay> {
   crate::timerange::parse_display(text)
+}
+
+/// Rows per `rows_window` fetch in the pending time-bitset walk: one window
+/// Vec plus one pair of intern-table locks per this many rows instead of per
+/// row (the matcher pass streams raw lines instead — this walk needs parsed
+/// ids, so it pages).
+const TIME_BITS_CHUNK: usize = 8192;
+
+/// The FR1 pending slot walk (the only caller is `ensure_criterion_bits`;
+/// `chunk` is production `TIME_BITS_CHUNK`): rows come in chunked
+/// `rows_window` batches, each row's ms-of-day resolves through the shared
+/// `TimeMsCache` — same semantics as the per-row form it replaced, whose
+/// window cut was one row (`chunk = 1` reproduces it exactly, the unit
+/// test's invariance anchor).
+fn build_time_bits(
+  model: &FileModel,
+  pending: &mut [(usize, TimeRange, LineBitset)],
+  chunk: usize,
+) {
+  let count = model.line_count() as usize;
+  let mut time_cache = TimeMsCache::new(model);
+  let mut offset = 0;
+  while offset < count {
+    let rows = model.rows_window(offset, chunk);
+    if rows.is_empty() {
+      break;
+    }
+    for row in &rows {
+      let Some(ms) = time_cache.ms_of(row.time_id) else { continue };
+      for (_, range, bs) in pending.iter_mut() {
+        if range.contains(ms) {
+          bs.set_bit(row.line_no as usize - 1);
+        }
+      }
+    }
+    offset += rows.len();
+  }
 }
 
 /// Per-recompute ms-of-day memo for the walks holding `Row::time_id` (the
@@ -1610,6 +1640,53 @@ mod tests {
     assert!(vis.time_ranges().is_empty());
     assert!(vis.time_range_meta().is_empty());
     assert_eq!(vis.visible_lines(&model), vec![1, 2, 3]);
+  }
+
+  /// The chunked pending time-bitset walk (`build_time_bits`) must set the
+  /// same membership bits wherever the `rows_window` batches are cut. The
+  /// synthetic model puts equal times across the cuts and an unparseable row
+  /// between them; `chunk = 1` IS the old per-row `parsed_row` walk, so
+  /// matching it proves the chunking changed nothing behaviorally.
+  #[test]
+  fn chunked_time_bits_walk_is_cut_size_invariant() {
+    let model = model_from(
+      "lv_vis_timebits_chunks",
+      concat!(
+        "2024-01-01T10:00:01.000 app LOG_MSG a\n",
+        "2024-01-01T10:00:01.000 app LOG_MSG b\n", // equal time, cut-straddling
+        "2024-01-01T10:00:02.000 app LOG_DBG c\n",
+        "not-a-time leftover\n", // unparseable: bit never set, cache None
+        "2024-01-01T10:00:03.500 app LOG_WRN d\n",
+        "2024-01-01T10:00:03.500 app LOG_ERR e\n", // equal ms, cut-straddling
+      )
+      .as_bytes(),
+    );
+    assert_eq!(model.line_count(), 6);
+    let ranges: Vec<TimeRange> = [
+      "10.00.01 - 10.00.02", // whole seconds 1..2: rows a,b,c
+      "10.00.03.4 - 10.00.03.9", // exact-points window: rows d,e
+      "11.00", // whole empty hour: nobody
+    ]
+    .iter()
+    .map(|r| TimeRange::parse(r).expect("valid range"))
+    .collect();
+
+    let build = |chunk: usize| -> Vec<Vec<u32>> {
+      let mut slots: Vec<(usize, TimeRange, LineBitset)> =
+        ranges.iter().enumerate().map(|(i, r)| (i, *r, LineBitset::new())).collect();
+      build_time_bits(&model, &mut slots, chunk);
+      let bits_of = |bs: &LineBitset| (0..6_u32).filter(|&i| bs.bit(i as usize)).collect();
+      slots.iter().map(|(_, _, bs)| bits_of(bs)).collect()
+    };
+
+    // The membership itself is the known-small truth (0-based line indexes).
+    let one_chunk = build(usize::MAX);
+    assert_eq!(one_chunk, vec![vec![0, 1, 2], vec![4, 5], Vec::<u32>::new()]);
+    // Every cut of the walk — per-row, mid-equal-time pair, mid-second run —
+    // lands on the single-chunk walk's bits.
+    for chunk in [1_usize, 2, 3, 4, 5, 6, 7] {
+      assert_eq!(build(chunk), one_chunk, "chunk {chunk} must match one-chunk walk");
+    }
   }
 
   /// The dual-path oracle over the time-range conjunct: every combination of
