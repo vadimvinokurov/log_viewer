@@ -59,8 +59,9 @@ export const commands = {
 	 */
 	addTimeRange: (raw: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("add_time_range", { raw }, options),
 	/**
-	 *  Toggle the time range at `id` (1-based, as the snapshot lists it); out
-	 *  of range is an Err, never a panic.
+	 *  Toggle the time range at `id` (0-based index in the LATEST snapshot's
+	 *  time_ranges list, same convention as filters); out of range is an Err,
+	 *  never a panic.
 	 */
 	setTimeRangeEnabled: (id: number, on: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_time_range_enabled", { id, on }, options),
 	/**  Remove the time range at `id`; out of range is an Err, never a panic. */
@@ -407,9 +408,9 @@ export type SpanDto_Serialize = {
 /**
  *  One time-range criterion of the snapshot (design 2026-12-03). `command`
  *  is the canonical display WITH the ":t " prefix — the prefix is added
- *  once, here at the DTO boundary. `id` is the 1-based position in the
+ *  once, here at the DTO boundary. `id` is the 0-based position in the
  *  time_ranges list of the LATEST snapshot, the same number the
- *  set/remove commands take.
+ *  set/remove commands take and the same convention as filters/pins.
  */
 export type TimeRangeMetaDto = {
 	id: number,
@@ -528,7 +529,8 @@ export type VisibilitySnapshotDto_Deserialize = {
 	pins: CriterionDto[],
 	/**
 	 *  Time ranges (design 2026-12-03), raw snake_case shape: the Time tab's
-	 *  rows, 1-based ids, `command` carrying the ":t " prefix.
+	 *  rows, 0-based ids (same convention as filters/pins), `command`
+	 *  carrying the ":t " prefix.
 	 */
 	time_ranges: TimeRangeMetaDto[],
 	categories_enabled: string[],
@@ -544,7 +546,8 @@ export type VisibilitySnapshotDto_Serialize = {
 	pins: CriterionDto[],
 	/**
 	 *  Time ranges (design 2026-12-03), raw snake_case shape: the Time tab's
-	 *  rows, 1-based ids, `command` carrying the ":t " prefix.
+	 *  rows, 0-based ids (same convention as filters/pins), `command`
+	 *  carrying the ":t " prefix.
 	 */
 	time_ranges: TimeRangeMetaDto[],
 	categories_enabled: string[],

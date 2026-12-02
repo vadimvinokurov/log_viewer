@@ -166,9 +166,9 @@ pub struct CriterionDto {
 
 /// One time-range criterion of the snapshot (design 2026-12-03). `command`
 /// is the canonical display WITH the ":t " prefix — the prefix is added
-/// once, here at the DTO boundary. `id` is the 1-based position in the
+/// once, here at the DTO boundary. `id` is the 0-based position in the
 /// time_ranges list of the LATEST snapshot, the same number the
-/// set/remove commands take.
+/// set/remove commands take and the same convention as filters/pins.
 #[derive(Debug, Clone, PartialEq, Serialize, specta::Type)]
 pub struct TimeRangeMetaDto {
   pub id: u32,
@@ -204,7 +204,8 @@ pub struct VisibilitySnapshotDto {
   pub filters: Vec<CriterionDto>,
   pub pins: Vec<CriterionDto>,
   /// Time ranges (design 2026-12-03), raw snake_case shape: the Time tab's
-  /// rows, 1-based ids, `command` carrying the ":t " prefix.
+  /// rows, 0-based ids (same convention as filters/pins), `command`
+  /// carrying the ":t " prefix.
   pub time_ranges: Vec<TimeRangeMetaDto>,
   pub categories_enabled: Vec<String>,
   /// §9 highlight rules (they survive reloads; opposite of pins).
@@ -324,13 +325,12 @@ impl VisibilityState {
     Ok(())
   }
 
-  /// 1-based snapshot id -> 0-based engine index of a time range, or the
-  /// contract `Err` (out of range is an Err, never a panic: the engine's
-  /// set/remove panic on out-of-range indexes).
+  /// 0-based snapshot id -> engine index of a time range (used directly,
+  /// like remove_filter_inner), or the contract `Err`: out of range is an
+  /// Err, never a panic (the engine's set/remove panic on out-of-range
+  /// indexes).
   fn time_range_idx(&self, id: u32) -> Result<usize, String> {
-    let idx = (id as usize)
-      .checked_sub(1)
-      .ok_or_else(|| criterion_err("time range", id))?;
+    let idx = id as usize;
     if idx >= self.vis.time_ranges().len() {
       return Err(criterion_err("time range", id));
     }
@@ -643,8 +643,9 @@ pub(crate) fn add_time_range_inner(vis: &VisState, raw: &str) -> Result<(), Stri
   Ok(())
 }
 
-/// Toggle the time range at `id` (1-based, as the snapshot lists it); out
-/// of range is an Err, never a panic.
+/// Toggle the time range at `id` (0-based index in the LATEST snapshot's
+/// time_ranges list, same convention as filters); out of range is an Err,
+/// never a panic.
 pub(crate) fn set_time_range_enabled_inner(vis: &VisState, id: u32, on: bool) -> Result<(), String> {
   let mut guard = vis.lock().map_err(|_| lock_err())?;
   let idx = guard.time_range_idx(id)?;
@@ -809,14 +810,14 @@ fn visibility_snapshot_locked(
       })
       .collect(),
     // The engine is the source of truth ((command_text, enabled) pairs);
-    // the shell only adds the 1-based id and the ":t " prefix.
+    // the shell only adds the id and the ":t " prefix.
     time_ranges: vis
       .vis
       .time_range_meta()
       .iter()
       .enumerate()
-      .map(|(i, (command, enabled))| TimeRangeMetaDto {
-        id: i as u32 + 1,
+      .map(|(id, (command, enabled))| TimeRangeMetaDto {
+        id: id as u32,
         command: format!(":t {command}"),
         enabled: *enabled,
       })
@@ -1615,8 +1616,9 @@ pub async fn add_time_range(
   add_time_range_inner(&vis, &raw)
 }
 
-/// Toggle the time range at `id` (1-based, as the snapshot lists it); out
-/// of range is an Err, never a panic.
+/// Toggle the time range at `id` (0-based index in the LATEST snapshot's
+/// time_ranges list, same convention as filters); out of range is an Err,
+/// never a panic.
 #[tauri::command]
 #[specta::specta]
 pub async fn set_time_range_enabled(
@@ -2080,18 +2082,18 @@ fn history_roundtrip_and_persistence() {
     add_time_range_inner(&vis, "10:10:10.000 - 10:10:12.000").unwrap();
     add_time_range_inner(&vis, "10.10").unwrap();
     let snap = visibility_snapshot_inner(&file, &vis, &_hl).unwrap();
-    // Raw snake_case shape, 1-based ids; the ":t " prefix is added once at
+    // Raw snake_case shape, 0-based ids; the ":t " prefix is added once at
     // the DTO boundary, the canonical display comes from the core.
     assert_eq!(
       snap.time_ranges,
       vec![
         TimeRangeMetaDto {
-          id: 1,
+          id: 0,
           command: ":t 10:10:10.000\u{2013}10:10:12.000".into(),
           enabled: true
         },
         TimeRangeMetaDto {
-          id: 2,
+          id: 1,
           command: ":t 10:10:00.000\u{2013}10:10:59.999".into(),
           enabled: true
         },
@@ -2118,18 +2120,18 @@ fn history_roundtrip_and_persistence() {
     let (file, vis, _hl) = bridge(MIX, "time_snapshot");
     add_time_range_inner(&vis, "10.10").unwrap();
     add_time_range_inner(&vis, "11.11 - 12.00").unwrap();
-    set_time_range_enabled_inner(&vis, 1, false).unwrap();
+    set_time_range_enabled_inner(&vis, 0, false).unwrap();
     let snap = visibility_snapshot_inner(&file, &vis, &_hl).unwrap();
     assert_eq!(
       snap.time_ranges,
       vec![
         TimeRangeMetaDto {
-          id: 1,
+          id: 0,
           command: ":t 10:10:00.000\u{2013}10:10:59.999".into(),
           enabled: false
         },
         TimeRangeMetaDto {
-          id: 2,
+          id: 1,
           command: ":t 11:11:00.000\u{2013}12:00:59.999".into(),
           enabled: true
         },
@@ -2137,21 +2139,20 @@ fn history_roundtrip_and_persistence() {
     );
     assert_eq!(snap.visible_count, 0); // 11:11..12:00 still narrows
     // Disabling the last active range narrows nothing again.
-    set_time_range_enabled_inner(&vis, 2, false).unwrap();
+    set_time_range_enabled_inner(&vis, 1, false).unwrap();
     let snap = visibility_snapshot_inner(&file, &vis, &_hl).unwrap();
     assert_eq!(snap.visible_count, 6);
-    // One-based ids: 0 and len+1 are Err, never a panic (toggling or removal).
-    assert!(set_time_range_enabled_inner(&vis, 0, true).is_err());
-    assert!(set_time_range_enabled_inner(&vis, 3, true).is_err());
-    assert!(remove_time_range_inner(&vis, 0).is_err());
-    assert!(remove_time_range_inner(&vis, 3).is_err());
+    // Ids are the 0-based list index (same convention as filters): length
+    // and beyond are Err, never a panic (toggling or removal).
+    assert!(set_time_range_enabled_inner(&vis, 2, true).is_err());
+    assert!(remove_time_range_inner(&vis, 2).is_err());
     // Removal shifts the ids of the rest (same convention as filters).
-    remove_time_range_inner(&vis, 1).unwrap();
+    remove_time_range_inner(&vis, 0).unwrap();
     let snap = visibility_snapshot_inner(&file, &vis, &_hl).unwrap();
     assert_eq!(
       snap.time_ranges,
       vec![TimeRangeMetaDto {
-        id: 1,
+        id: 0,
         command: ":t 11:11:00.000\u{2013}12:00:59.999".into(),
         enabled: false
       }]
