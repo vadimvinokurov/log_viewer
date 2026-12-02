@@ -810,12 +810,12 @@ pub(crate) fn search_visible_inner(
   let mut positions = Vec::new();
   for (idx, &line) in lines.iter().enumerate() {
     let index = line as usize - 1; // 1-based line -> 0-based row (contract)
-    // The line number is the position in the file itself (stage 2: no row
-    // parse in the search pass — the raw text carries everything a search
-    // matcher needs, and the cached list is derived from the same model).
     let line_no = u32::try_from(index + 1).unwrap_or(u32::MAX);
-    // The same lossy line text the §7 engine filters on (from the mmap).
-    let text = model.line_text(index);
+    // §8 scoping: search matches the parsed §3 message field only — the
+    // same bytes the visibility criteria (§7) and highlights (§9) judge.
+    let text = String::from_utf8_lossy(
+      logviewer_core::parser::parse_parts(model.format(), model.line_bytes(index)).message,
+    );
     if matcher.matches(&text, line_no) {
       positions.push(idx as u32);
     }
@@ -2086,13 +2086,18 @@ fn history_roundtrip_and_persistence() {
   #[test]
   fn search_regex_and_simple_modes_match_the_core_matcher() {
     let (file, vis, _hl) = bridge_search(MIX, "modes");
-    // Regex over the visible sequence: lines 1,2,3,4,6 carry a LOG_ tag,
-    // line 5 (standalone) does not; positions ascend and skip the gap.
+    // §8 scoping: patterns match the message field only. The LOG_ tags are
+    // level-field bytes, so a message-scoped regex over them finds nothing
+    // even though five raw lines carry one.
     let r = search_visible_inner(&file, &vis, "regex", "LOG_[A-Z]+").unwrap();
-    assert_eq!(r.positions, vec![0, 1, 2, 3, 5]);
-    assert_eq!(r.total, 5);
+    assert_eq!(r, SearchMatchDto { total: 0, positions: vec![] });
+    // The timestamp is not part of the message either.
+    let r = search_visible_inner(&file, &vis, "regex", "2024-01-01T10").unwrap();
+    assert_eq!(r, SearchMatchDto { total: 0, positions: vec![] });
+    // Message regex over the visible sequence.
     let r = search_visible_inner(&file, &vis, "regex", "retr(y|ies)").unwrap();
     assert_eq!(r.positions, vec![5]);
+    assert_eq!(r.total, 1);
     // Simple boolean query (§6 semantics through the core matcher).
     let r = search_visible_inner(&file, &vis, "simple", "\"timeout\" OR \"disk\"").unwrap();
     assert_eq!(r.positions, vec![2, 3]);
