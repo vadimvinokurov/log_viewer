@@ -18,7 +18,8 @@
 //!   filter active.
 //! - `search`: one pass over the full visible list (the `search_visible_inner`
 //!   cost) for plain / regex / simple matchers, replicating the shell's
-//!   cache-driven loop (lossy raw text + matcher per row).
+//!   cache-driven loop (borrowed parse + lossy message + matcher per row).
+//!   The baseline `message-scope-before` holds the pre-change raw-line path.
 //! - `highlight`: `highlights::row_spans` over a 10k-line window per mode.
 //! - `get_rows`: a 1000-row window at 50% of the visible list, replicating the
 //!   shell's visible-cache slice path (`visible_lines` once, then row lookup
@@ -173,18 +174,28 @@ fn bench_visibility(c: &mut Criterion, label: &str, model: &FileModel) {
     vis.add_filter(Matcher::plain(PLAIN_PAT));
     b.iter(|| black_box(vis.visible_lines(model)))
   });
+  // ..plus one enabled plain pin: a pin forces the judging walk (§12 — a
+  // pinned row bypasses categories, levels and filters), so every line is
+  // matched against the pin criterion.
+  g.bench_function("recompute_all_categories_one_pin", |b| {
+    let mut vis = all_categories(model);
+    vis.add_pin(Matcher::plain(PLAIN_PAT));
+    b.iter(|| black_box(vis.visible_lines(model)))
+  });
   g.finish();
 }
 
 /// One full pass over a visibility cached list, exactly as the shell's
-/// `search_visible_inner` walks it (lossy line text + matcher per row; the
-/// line number is the 0-based position + 1 — no row parse at all, stage 2).
+/// `search_visible_inner` walks it (borrowed parse + lossy message + matcher
+/// per row; the line number is the 0-based position + 1 — §8 message scope).
 fn search_pass(model: &FileModel, lines: &[u32], matcher: &Matcher) -> usize {
   let mut hits = 0usize;
   for &line in lines {
     let index = line as usize - 1; // 1-based line -> 0-based row (contract)
     let line_no = u32::try_from(index + 1).expect("line numbers under u32::MAX");
-    let text = model.line_text(index);
+    let text = String::from_utf8_lossy(
+      logviewer_core::parser::parse_parts(model.format(), model.line_bytes(index)).message,
+    );
     if matcher.matches(&text, line_no) {
       hits += 1;
     }
