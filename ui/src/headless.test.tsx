@@ -180,6 +180,7 @@ type Headless = {
   select: (index: number, kind: "click" | "toggle" | "range") => unknown;
   toggleCategory: (path: string, on: boolean) => Promise<unknown>;
   scrollToRow: (lineNo: number) => unknown;
+  wheel: (deltaY?: unknown, ts?: unknown) => void;
   viewport: () => {
     scrollTop: number;
     anchor: { index: number; line: number } | null;
@@ -303,5 +304,68 @@ describe("headless transition scenario (spec 2026-12-01-transition-frame)", () =
     // scrollTop 0: the deterministic paint of the frame's first band —
     // exactly the frame's rows for the virtual range.
     expect(lines).toEqual(SEQ_B.slice(0, VIEWPORT_ROWS + 150));
+  });
+
+  it("__headless.wheel drives the real table's SHARED scroll handler (log_viewer2-xe0)", async () => {
+    const { stub } = scenarioStub();
+    (window as unknown as Record<string, unknown>).__ipcStub = stub;
+    vi.resetModules();
+    const { installHeadlessConsole } = await import("./headless");
+    installHeadlessConsole();
+    const headless = (window as unknown as Record<string, unknown>)
+      .__headless as Headless;
+    const console_ = (
+      (await import("./uiConsole")) as typeof import("./uiConsole")
+    ).console_;
+    // A minimal Shell: the same console wiring the app uses (§4 RPC).
+    const Shell = () => {
+      const [, force] = useState(0);
+      useEffect(() => console_.subscribe(() => force((n) => n + 1)), []);
+      const snap = console_.getSnapshot();
+      const ref = useRef<LogTableHandle | null>(null);
+      useEffect(() => {
+        console_.setTableHandle(ref.current);
+      }, []);
+      return createElement(LogTable, {
+        rowCount: snap.visibility?.visibleCount ?? 0,
+        fileEpoch: 1,
+        visibilityEpoch: snap.visibilityEpoch,
+        selection: snap.selection,
+        transition: snap.transition,
+        pins: [],
+        columnWidths: DEFAULT_COLUMN_WIDTHS,
+        onColumnSet: vi.fn(),
+        onColumnCommit: vi.fn(),
+        onColumnReset: vi.fn(),
+        onRowClick: vi.fn(),
+        ref,
+      });
+    };
+    const rendered = render(createElement(Shell));
+    const scrollEl = rendered.container.querySelector(".table-scroll");
+    if (!(scrollEl instanceof HTMLElement)) {
+      throw new Error("harness: .table-scroll not found");
+    }
+    Object.defineProperty(scrollEl, "clientWidth", { configurable: true, get: () => 400 });
+    Object.defineProperty(scrollEl, "clientHeight", { configurable: true, get: () => 90 });
+    await act(async () => {
+      ResizeObserverStub.notifyAll();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await headless.load("/tmp/log.txt");
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    // The RPC path IS the wheel path: identical px integration (positive =
+    // scroll down), read back through the viewport snapshot.
+    headless.wheel(150);
+    expect(headless.viewport()?.scrollTop).toBe(150);
+    headless.wheel(150);
+    expect(headless.viewport()?.scrollTop).toBe(300);
+    // The range clamps: a huge wheel toward the end stops at the maximum
+    // (10,728 = 600*18 + 18 − 90) and beyond-EOF rows stay paintable there.
+    headless.wheel(1_000_000);
+    expect(headless.viewport()?.scrollTop).toBe(SEQ_A.length * 18 + 18 - 90);
   });
 });
