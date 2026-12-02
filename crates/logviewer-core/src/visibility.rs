@@ -1,12 +1,14 @@
 //! Combined row-visibility engine (FUNCTIONAL_SPEC §7, §11, §12).
 //!
-//! The engine owns the four independent visibility mechanisms of §7 and
-//! answers two questions over a loaded `FileModel`:
+//! The engine owns the visibility mechanisms of §7 plus the FR1
+//! time ranges and answers two questions over a loaded `FileModel`:
 //!
 //! - `visible_lines`: the 1-based line numbers passing the combined rule
 //!   `visible = (text filters empty OR matches at least one ACTIVE filter)
-//!   AND level enabled AND category enabled OR pinned`. A pin (§12) bypasses
-//!   filters, levels and categories.
+//!   AND level enabled AND category enabled AND ms-of-day inside some
+//!   ACTIVE time range (FR1; the conjunct is all-ones with none enabled)
+//!   OR pinned`. A pin (§12) bypasses filters, levels, categories and
+//!   time ranges.
 //! - `level_counts_excluding_levels`: per-level counters for the level
 //!   buttons (§11). They IGNORE the level toggles: for each level they count
 //!   the rows that would become visible if that level were enabled, i.e. the
@@ -31,6 +33,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use crate::matching::Matcher;
 use crate::parser::Level;
+use crate::timerange::{MsOfDay, TimeRange};
 use crate::workspace::{FileModel, LEVELS, LineBitset};
 
 /// One user criterion with an on/off switch (filters, pins).
@@ -39,22 +42,35 @@ pub struct Criterion {
   pub enabled: bool,
 }
 
+/// One FR1 time-range criterion with an on/off switch; the `TimeRange` was
+/// parsed once at `add_time_range` time (`Err` never stores anything).
+#[derive(Clone, Debug)]
+pub struct TimeRangeCriterion {
+  pub range: TimeRange,
+  pub enabled: bool,
+}
+
 /// Combined visibility state over any loaded file (§7).
 ///
-/// cx4.4: every criterion (filter, pin) carries a cached line bitset — the
-/// full-file membership of its matcher, built in ONE streamed pass at the
-/// next recompute after the criterion was added (or after a file reload
-/// invalidates the cache by generation). With the bitsets warm, a recompute
-/// is pure set algebra per the §7 formula: an ENABLED pin's rows bypass
-/// filters, categories and levels; everything else must pass the OR of the
-/// enabled filters' bitsets (or no active filter at all), the category mask
-/// and the enabled-level union. Enable/disable toggles and category/level
-/// clicks therefore never stream the file again.
+/// cx4.4: every criterion (filter, pin, time range) carries a cached line
+/// bitset — the full-file membership of its matcher (per ms-of-day for
+/// ranges), built in ONE pass at the next recompute after the criterion was
+/// added (or after a file reload invalidates the cache by generation). With
+/// the bitsets warm, a recompute is pure set algebra per the §7/FR1
+/// formula: an ENABLED pin's rows bypass filters, categories, time ranges
+/// and levels; everything else must pass the OR of the enabled filters'
+/// bitsets (or no active filter at all), the enabled time ranges' bitsets
+/// (OR again, all-ones when none are enabled), the category mask and the
+/// enabled-level union. Enable/disable toggles and category/level clicks
+/// therefore never stream the file again.
 pub struct Visibility {
   /// Text filters; they combine with OR (§5, §7).
   filters: Vec<Criterion>,
   /// Pins; an active pin makes its rows visible unconditionally (§12).
   pins: Vec<Criterion>,
+  /// FR1 time ranges; the enabled ones combine with OR into the walk's
+  /// time conjunct (`all-ones` when none are enabled).
+  time_ranges: Vec<TimeRangeCriterion>,
   /// Toggle per level, indexed in `LEVELS` order.
   levels_enabled: [bool; 6],
   /// Whitelist of enabled category paths (§7, §10): an absent path — or an
@@ -65,6 +81,11 @@ pub struct Visibility {
   /// model generation yet (built in one pass by `ensure_criterion_bits`).
   filter_bits: Vec<Option<LineBitset>>,
   pin_bits: Vec<Option<LineBitset>>,
+  /// The FR1 criterion bitsets (one per time range, parallel to
+  /// `time_ranges`): row membership by ms-of-day. `None` marks a pending
+  /// slot (built by `ensure_criterion_bits` in one row walk; generation
+  /// invalidation applies like every criterion bitset).
+  time_bits: Vec<Option<LineBitset>>,
   /// The `FileModel::generation` the bits were built against; 0 = none.
   bits_generation: u64,
 }
@@ -88,10 +109,12 @@ impl Visibility {
     Visibility {
       filters: Vec::new(),
       pins: Vec::new(),
+      time_ranges: Vec::new(),
       levels_enabled: [true; 6],
       categories_enabled: BTreeSet::new(),
       filter_bits: Vec::new(),
       pin_bits: Vec::new(),
+      time_bits: Vec::new(),
       bits_generation: 0,
     }
   }
@@ -124,6 +147,51 @@ impl Visibility {
     self.pins.remove(idx);
     self.pin_bits.remove(idx);
     self
+  }
+
+  /// Add a time range from its raw `:t` operand (the literal prefix stays
+  /// with the IPC layer; the parser FR2 grammar handles the rest), enabled
+  /// (§10.1: a new criterion starts checked). `Err` (`raw` fails FR2/FR3 —
+  /// bad grammar, out-of-range values, reversed span) stores nothing; a new
+  /// range's bitset builds on the next recompute.
+  pub fn add_time_range(&mut self, raw: &str) -> Result<&mut Self, String> {
+    let range = TimeRange::parse(raw)?;
+    self.time_ranges.push(TimeRangeCriterion { range, enabled: true });
+    self.time_bits.push(None);
+    Ok(self)
+  }
+
+  /// Remove the time range at `idx` (panics when out of range, like `Vec::remove`).
+  pub fn remove_time_range(&mut self, idx: usize) -> &mut Self {
+    self.time_ranges.remove(idx);
+    self.time_bits.remove(idx);
+    self
+  }
+
+  pub fn set_time_range_enabled(&mut self, idx: usize, on: bool) -> &mut Self {
+    self.time_ranges[idx].enabled = on;
+    self
+  }
+
+  pub fn clear_time_ranges(&mut self) -> &mut Self {
+    self.time_ranges.clear();
+    self.time_bits.clear();
+    self
+  }
+
+  /// The time-range criteria, in command order.
+  pub fn time_ranges(&self) -> &[TimeRangeCriterion] {
+    &self.time_ranges
+  }
+
+  /// (canonical `command_text`, enabled) per time range — the snapshot/IPC
+  /// source of truth for the Time tab (canonical display, `start`/`EOF`
+  /// ends, en-dash separator).
+  pub fn time_range_meta(&self) -> Vec<(String, bool)> {
+    self.time_ranges
+      .iter()
+      .map(|c| (c.range.command_text(), c.enabled))
+      .collect()
   }
 
   pub fn set_level_enabled(&mut self, level: Level, on: bool) -> &mut Self {
@@ -176,12 +244,14 @@ impl Visibility {
   }
 
   /// Resident size of the built criterion bitsets (the cx4.4 benchmark
-  /// composition line; one `line_count / 8` bitset per filter and pin).
+  /// composition line; one `line_count / 8` bitset per filter, pin and
+  /// time range).
   pub fn criterion_bits_bytes(&self) -> usize {
     self
       .filter_bits
       .iter()
       .chain(self.pin_bits.iter())
+      .chain(self.time_bits.iter())
       .flatten()
       .map(LineBitset::heap_bytes)
       .sum()
@@ -216,15 +286,17 @@ impl Visibility {
     mask
   }
 
-  /// The full bitset recompute (cx4.4). Per flat word (bit `i` = 1-based
-  /// line `i + 1`):
+  /// The full bitset recompute (cx4.4 + FR1). Per flat word (bit `i` =
+  /// 1-based line `i + 1`):
   ///
   /// ```text
   /// effective_filter = OR(enabled filter bitsets)   — all-ones when none are enabled (§7)
+  /// time_mask        = OR(enabled range bitsets)    — all-ones when none are enabled (FR1)
   /// pinned           = OR(enabled pin bitsets)      — §12: bypasses everything
-  /// universe         = pinned | (effective_filter & category_mask)   (§11 counters' rows)
+  /// universe         = pinned | (effective_filter & time_mask & category_mask)
+  ///                                                                     (§11 counters' rows)
   /// counts[l]        = popcount(level_bits[l] AND universe)          (toggles ignored)
-  /// visible          = pinned | (effective_filter & category_mask & level_union)
+  /// visible          = pinned | (effective_filter & time_mask & category_mask & level_union)
   /// ```
   ///
   /// The output lines are the `visible` set walked word by word in
@@ -268,6 +340,22 @@ impl Visibility {
     } else {
       None
     };
+    let time_mask: Option<Vec<u64>> = if self.time_ranges.iter().any(|c| c.enabled) {
+      let mut t = vec![0_u64; words];
+      for (c, slot) in self.time_ranges.iter().zip(self.time_bits.iter()) {
+        // The same conservative lower bound as the filter slots: a missing
+        // (pending) bitset contributes nothing — never wrong; the build pass
+        // ran this recompute.
+        if c.enabled
+          && let Some(bs) = slot.as_ref()
+        {
+          bs.or_into_flatten(&mut t);
+        }
+      }
+      Some(t)
+    } else {
+      None
+    };
     if cat.iter().all(|&w| w == 0) && pinned.is_none() {
       // The empty-whitelist floor: no category survives §10 and no pin
       // bypasses — nothing can be visible or counted (cx4.3 shortcut).
@@ -286,12 +374,14 @@ impl Visibility {
     }
     for (w, u) in universe.iter_mut().enumerate() {
       let c = cat[w];
-      // `!0` = "no active filter narrows anything" (§7).
+      // `!0` = "no active filter narrows anything" (§7); the FR1 time
+      // conjunct behaves the same when no range is enabled.
       let f = filters.as_ref().map_or(!0, |f| f[w]);
+      let t = time_mask.as_ref().map_or(!0, |t| t[w]);
       let p = pinned.as_ref().map_or(0_u64, |p| p[w]);
-      *u = p | (f & c);
+      *u = p | (f & t & c);
       let lu = if any_level { level_union[w] } else { 0 };
-      visible[w] = p | (f & c & lu);
+      visible[w] = p | (f & t & c & lu);
     }
     let mut counts = [0_u64; 6];
     for (l, level_bits) in bits.levels.iter().enumerate() {
@@ -344,6 +434,9 @@ impl Visibility {
         *slot = None;
       }
       for slot in self.pin_bits.iter_mut() {
+        *slot = None;
+      }
+      for slot in self.time_bits.iter_mut() {
         *slot = None;
       }
       self.bits_generation = generation;
@@ -399,33 +492,73 @@ impl Visibility {
         self.pin_bits[idx] = Some(bs);
       }
     }
+    // Pending time-range bitsets (FR1): ONE walk over the parsed rows
+    // builds every pending slot — membership is per-row time-of-day, not a
+    // matcher verdict, so the walk goes through `parsed_row`, resolving each
+    // row's ms through the shared id-keyed `TimeMsCache` (`None` =
+    // unparseable time text — the row is inside no range). Same amortization
+    // story as the matcher pass above: one pass per added range (or per
+    // invalidated generation), no re-walk on a pure toggle.
+    let mut pending: Vec<(usize, TimeRange, LineBitset)> = self
+      .time_ranges
+      .iter()
+      .enumerate()
+      .filter(|&(idx, _)| self.time_bits[idx].is_none())
+      .map(|(idx, c)| (idx, c.range, LineBitset::new()))
+      .collect();
+    if !pending.is_empty() {
+      let mut time_cache = TimeMsCache::new(model);
+      for i in 0..model.line_count() as usize {
+        let Some(row) = model.parsed_row(i) else { break };
+        let Some(ms) = time_cache.ms_of(row.time_id) else { continue };
+        for (_, range, bs) in pending.iter_mut() {
+          if range.contains(ms) {
+            bs.set_bit(row.line_no as usize - 1);
+          }
+        }
+      }
+    }
+    for (idx, _, bs) in pending {
+      self.time_bits[idx] = Some(bs);
+    }
   }
 
   /// The cx4.2 streaming walk, kept verbatim (the cx4.3 naive twin): the
   /// single §16-stage-2 pass behind the pre-cx4.3 `visible_with_counts` —
   /// and in production the route any ENABLED pin forces (§12: a pinned row
   /// bypasses categories, levels and filters, so every line must be judged).
+  /// FR1: the walk applies the same time conjunct as the bitset algebra —
+  /// the row's ms resolves through `time_ms_of_text`, whose input here is
+  /// exactly the interned display text (`intern` keys by the lossy bytes of
+  /// `parts.time`), so the equality with the other two walks is exact.
   pub fn visible_with_counts_scan(&self, model: &FileModel) -> (Vec<u32>, [u64; 6]) {
     // The interned-path index is rebuilt per recompute from the model's
     // distinct categories only — O(distinct paths), not O(rows).
     let index = CategoryIndex::build(model, &self.categories_enabled);
     let mut lines = Vec::new();
     let mut counts = [0_u64; 6];
+    let any_time = self.time_ranges.iter().any(|c| c.enabled);
     // When no pin and no ACTIVE filter exists, nothing judges the line text
     // — the whole-line lossy copy (profiled at ~2x the parse cost over 13M
     // lines, §16 stage 2) is skipped and the walk uses only the borrowed
-    // parse's category and level fields.
+    // parse's category and level fields. An enabled time range keeps the
+    // fast walk available: it judges ms-of-day, never the message text.
     let no_criteria = self.pins.is_empty() && self.filters.iter().all(|c| !c.enabled);
     model.scan_lines(&mut |line_no, line| {
+      let parts = crate::parser::parse_parts(model.format(), line);
+      // FR1 ms-of-day resolution (all three walks funnel through the same
+      // rule); `None` = the row is inside no range. Zero cost when no range
+      // is enabled.
+      let time_ok = !any_time
+        || self.passes_time(time_ms_of_text(&String::from_utf8_lossy(parts.time)));
       if no_criteria {
         // Pure category/level walk: the borrowed parse, no line-text copy.
-        let parts = crate::parser::parse_parts(model.format(), line);
         // Intern-table semantics: a missing category is the `uncategorized`
         // constant (§3); the lossy text is what the intern table would hold.
         let category = String::from_utf8_lossy(
           parts.category.unwrap_or(crate::parser::UNCATEGORIZED.as_bytes()),
         );
-        if !index.row_allowed(self, &category) {
+        if !time_ok || !index.row_allowed(self, &category) {
           return;
         }
         counts[level_index(parts.level)] += 1;
@@ -435,16 +568,15 @@ impl Visibility {
         return;
       }
       // The match text is the §3 message field (§5/§7/§12 scoping): the
-      // borrowed parse must run first, the criteria judge only its message
+      // borrowed parse has run above, the criteria judge only its message
       // bytes (lossy, borrowed when valid). A pinned row bypasses every
-      // mechanism (§12).
-      let parts = crate::parser::parse_parts(model.format(), line);
+      // mechanism, the FR1 range included (§12).
       let text = String::from_utf8_lossy(parts.message);
       let pinned = self.pinned(&text, line_no);
-      // A row that no active filter selects (and no pin holds) skips the
-      // category/level checks — the interned category it would need is read
-      // from the same parse above.
-      if !pinned && !self.matches_any_filter(&text, line_no) {
+      // A row that no active filter selects — or no enabled range covers —
+      // (and no pin holds) skips the category/level checks — the interned
+      // category it would need is read from the same parse above.
+      if !pinned && (!time_ok || !self.matches_any_filter(&text, line_no)) {
         return;
       }
       // Intern-table semantics: a missing category is the `uncategorized`
@@ -469,17 +601,21 @@ impl Visibility {
   /// re-walks its `/`-separated ancestor prefixes against the whitelist
   /// (rows come from the lazy windows; the window path itself is covered by
   /// the parser dual-path tests to be byte-identical to the eager reference).
+  /// FR1: each row's ms-of-day resolves through the shared id-keyed
+  /// `TimeMsCache`.
   fn visible_with_counts_reference(&self, model: &FileModel) -> (Vec<u32>, [u64; 6]) {
     let mut lines = Vec::new();
     let mut counts = [0_u64; 6];
     let count = model.line_count() as usize;
+    let mut time_cache = TimeMsCache::new(model);
     for i in 0..count {
       let Some(row) = model.parsed_row(i) else { break };
       // §5/§7/§12 scoping: criteria judge the parsed message only.
       let text = row.message.as_str();
       let pinned = self.pinned(text, row.line_no);
       if !pinned
-        && !(self.matches_any_filter(text, row.line_no)
+        && !(self.passes_time(time_cache.ms_of(row.time_id))
+          && self.matches_any_filter(text, row.line_no)
           && self.category_allowed_reference(&model.category_text(row.category_id)))
       {
         continue;
@@ -501,6 +637,15 @@ impl Visibility {
   /// least one active filter must match (OR).
   fn matches_any_filter(&self, text: &str, line_no: u32) -> bool {
     !self.filters.iter().any(|c| c.enabled) || self.filters.iter().any(|c| c.enabled && c.matcher.matches(text, line_no))
+  }
+
+  /// FR1 row-level time rule: with no enabled range the conjunct is
+  /// all-ones; otherwise at least one enabled range must contain the row's
+  /// ms-of-day (OR). `None` = an unparseable time-of-day — the row is
+  /// inside no range.
+  fn passes_time(&self, ms: Option<MsOfDay>) -> bool {
+    !self.time_ranges.iter().any(|c| c.enabled)
+      || ms.is_some_and(|ms| self.time_ranges.iter().any(|c| c.enabled && c.range.contains(ms)))
   }
 
   #[cfg(test)]
@@ -581,6 +726,38 @@ impl<'m> CategoryIndex<'m> {
       || Self::path_allowed(category, &vis.categories_enabled),
       |&id| self.allowed[id as usize],
     )
+  }
+}
+
+/// The ONE ms-of-day resolution every walk funnels through (FR1):
+/// `TimeRange::parse_display` of a row's time-of-day display text. `None`
+/// = the text deviates from the strict `HH:MM:SS.mmm` shape — the row is
+/// inside no range.
+fn time_ms_of_text(text: &str) -> Option<MsOfDay> {
+  crate::timerange::parse_display(text)
+}
+
+/// Per-recompute ms-of-day memo for the walks holding `Row::time_id` (the
+/// pending time-bitset build in `ensure_criterion_bits`, the naive
+/// reference): time-of-day texts repeat densely, so the
+/// `time_ms_of_text(model.time_text(id))` resolution memoizes by id (the
+/// scan twin resolves the same text live — `intern` keys it by the exact
+/// same lossy bytes, so the results are identical).
+struct TimeMsCache<'m> {
+  model: &'m FileModel,
+  by_id: HashMap<u32, Option<MsOfDay>>,
+}
+
+impl<'m> TimeMsCache<'m> {
+  fn new(model: &'m FileModel) -> TimeMsCache<'m> {
+    TimeMsCache { model, by_id: HashMap::new() }
+  }
+
+  fn ms_of(&mut self, id: u32) -> Option<MsOfDay> {
+    *self
+      .by_id
+      .entry(id)
+      .or_insert_with(|| time_ms_of_text(&self.model.time_text(id)))
   }
 }
 
@@ -1305,5 +1482,205 @@ mod tests {
     let words2 = model2.visibility_bits().flat_words();
     let _ = vis.visible_with_counts(&model2);
     assert_eq!(bitset_lines(vis.filter_bits(0).unwrap(), words2), vec![1, 2]);
+  }
+
+  // ---------------------------------------- FR1 time-range criterion store
+
+  /// The timestamp fixture for the time-range tests: three Msg rows at
+  /// 10:10:09.000, 10:10:11.000 and 10:10:13.000 (so `10.10.10 - 10.10.12`
+  /// — bounds 10:10:10.000 ..= 10:10:12.999 — matches only the middle row).
+  /// Numbers and shapes only — no test_logs/ content.
+  const TIMES: &[u8] = concat!(
+    "2026-01-01T10:10:09.000 app LOG_MSG before\n",
+    "2026-01-01T10:10:11.000 app/main LOG_MSG inside\n",
+    "2026-01-01T10:10:13.000 app/net LOG_MSG after\n",
+  )
+  .as_bytes();
+
+  fn times_model() -> FileModel {
+    model_from("lv_visibility_times", TIMES)
+  }
+
+  /// FR1: an active time range narrows the visible rows (and the §11
+  /// universe behind the counters) to those whose ms-of-day it contains.
+  #[test]
+  fn time_narrows_rows_by_timestamp() {
+    let model = times_model();
+    let mut vis = all_categories(&model);
+    vis.add_time_range("10.10.10 - 10.10.12").unwrap();
+    assert_eq!(vis.visible_lines(&model), vec![2]);
+    assert_eq!(vis.level_counts_excluding_levels(&model), [0, 0, 0, 1, 0, 0]);
+  }
+
+  /// FR1: two enabled ranges combine with OR — a row inside either one is
+  /// in the universe.
+  #[test]
+  fn time_ranges_combine_with_or() {
+    let model = times_model();
+    let mut vis = all_categories(&model);
+    vis.add_time_range("10.10.09").unwrap(); // whole second -> row 1
+    vis.add_time_range("10.10.13").unwrap(); // whole second -> row 3
+    assert_eq!(vis.visible_lines(&model), vec![1, 3]);
+  }
+
+  /// FR1: an unticked range narrows nothing — visibility (rows and
+  /// counters) is byte-identical to the engine state without the tick.
+  #[test]
+  fn disabled_time_range_narrows_nothing() {
+    let model = times_model();
+    let mut vis = all_categories(&model);
+    vis.add_time_range("10.10.10 - 10.10.12").unwrap();
+    vis.set_time_range_enabled(0, false);
+    assert_eq!(vis.visible_with_counts(&model), (vec![1, 2, 3], [0, 0, 0, 3, 0, 0]));
+    // Parity on the unticked state as well.
+    assert_eq!(vis.visible_with_counts(&model), vis.visible_with_counts_scan(&model));
+    // Re-ticking narrows again.
+    vis.set_time_range_enabled(0, true);
+    assert_eq!(vis.visible_lines(&model), vec![2]);
+  }
+
+  /// FR1: the empty store leaves the walk's time conjunct all-ones —
+  /// nothing can change, including the scan twin's decisions.
+  #[test]
+  fn no_time_range_yields_all_ones() {
+    let model = times_model();
+    let mut vis = all_categories(&model);
+    vis.add_filter(Matcher::plain("e")); // an active filter matching all three messages
+    assert_eq!(vis.visible_with_counts(&model), (vec![1, 2, 3], [0, 0, 0, 3, 0, 0]));
+    assert_eq!(vis.visible_with_counts(&model), vis.visible_with_counts_scan(&model));
+    assert!(vis.time_ranges().is_empty());
+    assert!(vis.time_range_meta().is_empty());
+  }
+
+  /// FR1 + §12: a pinned row stays visible whether or not its ms-of-day is
+  /// inside an active range — the pin bypasses the range like every other
+  /// mechanism.
+  #[test]
+  fn pins_bypass_time_range() {
+    let model = times_model();
+    let mut vis = all_categories(&model);
+    vis.set_level_enabled(Level::Msg, false); // the range's only level
+    vis.add_time_range("10.10.10 - 10.10.12").unwrap(); // narrows to row 2
+    assert!(vis.visible_lines(&model).is_empty());
+    vis.add_pin(Matcher::line_no(1)); // pinned row is OUTSIDE the range
+    assert_eq!(vis.visible_lines(&model), vec![1]);
+  }
+
+  /// FR1: the §11 counters count through the shared universe — pinned rows
+  /// outside the range stay counted, in-range rows keep their level count.
+  #[test]
+  fn level_counts_respect_time_ranges() {
+    let model = times_model();
+    let mut vis = all_categories(&model);
+    vis.add_time_range("10.10.10 - 10.10.12").unwrap(); // narrows to row 2
+    vis.add_pin(Matcher::line_no(1)); // pinned row is OUTSIDE the range
+    assert_eq!(vis.level_counts_excluding_levels(&model), [0, 0, 0, 2, 0, 0]);
+    assert_eq!(vis.level_counts_excluding_levels(&model), vis.visible_with_counts_scan(&model).1);
+    assert_eq!(vis.visible_lines(&model), vec![1, 2]);
+  }
+
+  /// FR4: format-A rows match by their TIME-OF-DAY alone — the `T`-date
+  /// prefix of `2026-01-01T10:10:11.000` is stripped before the range math,
+  /// and a row whose first token is no time-of-day at all is in no range.
+  #[test]
+  fn time_ranges_use_timeofday_of_datetime_rows() {
+    let model = model_from(
+      "lv_visibility_timeofday",
+      concat!(
+        "2026-01-01T10:10:11.000 app/main LOG_MSG inside\n",
+        "not-a-time leftover\n",
+      )
+      .as_bytes(),
+    );
+    let mut vis = all_categories(&model);
+    vis.set_category_enabled("app", true); // the ancestor of app/main (row 2 is uncategorized)
+    vis.add_time_range("10.10.10 - 10.10.12").unwrap();
+    assert_eq!(vis.visible_lines(&model), vec![1]);
+    assert_eq!(vis.level_counts_excluding_levels(&model), [0, 0, 0, 1, 0, 0]);
+  }
+
+  /// FR2/FR3 over the store API: an invalid operand (`99.99` = hour 99) or
+  /// a reversed span is an `Err` and stores nothing — visibility untouched.
+  #[test]
+  fn invalid_time_raw_sets_nothing_and_errors() {
+    let model = times_model();
+    let mut vis = all_categories(&model);
+    assert!(vis.add_time_range("99.99").is_err());
+    assert!(vis.add_time_range("10.11 - 10.10").is_err(), "a reversed span is an Err");
+    assert!(vis.time_ranges().is_empty());
+    assert!(vis.time_range_meta().is_empty());
+    assert_eq!(vis.visible_lines(&model), vec![1, 2, 3]);
+  }
+
+  /// The dual-path oracle over the time-range conjunct: every combination of
+  /// time-range enable states — mixed with filter/pin enable states, the
+  /// category whitelists and the level toggles, over both formats — must
+  /// make the bitset path, the streaming scan and the naive reference decide
+  /// identically (the cx4.4 matrix style, extended by FR1).
+  #[test]
+  fn time_range_paths_stay_in_parity() {
+    for (format_label, format) in [("a", Format::Ksiva), ("b", Format::Plain)] {
+      let model = generated_model(format);
+      let categories: Vec<String> = model.categories().map(str::to_owned).collect();
+      for (cat_label, whitelist) in [("all", 0_u8), ("parents off", 1_u8), ("leaves only", 2_u8)] {
+        let mut vis = Visibility::new();
+        match whitelist {
+          0 => {
+            for path in &categories {
+              all_with_ancestors(path, &mut vis);
+            }
+          }
+          1 => {
+            for path in &categories {
+              all_with_ancestors(path, &mut vis);
+            }
+            vis.set_category_enabled("app", false);
+            vis.set_category_enabled("α", false);
+          }
+          _ => {
+            for path in ["app/main/db", "α/β/δ", "uncategorized"] {
+              vis.set_category_enabled(path, true);
+            }
+          }
+        }
+        vis.add_filter(Matcher::plain("message")); // f0: most rows
+        vis.add_pin(Matcher::line_no(41)); // p0: exactly one row
+        // t0 covers rows 6-8 (ms-of-day 10.00.05.005 .. 10.00.07.000, a
+        // two-field uncategorized row included), t1 exactly row 21, t2 the
+        // whole empty hour 11.00 — the OR of disjoint/empty sets.
+        vis.add_time_range("10.00.05 - 10.00.07").unwrap();
+        vis.add_time_range("10.00.20").unwrap();
+        vis.add_time_range("11.00").unwrap();
+        vis.set_filter_enabled(0, false);
+        vis.set_pin_enabled(0, false);
+        vis.set_time_range_enabled(0, false);
+        vis.set_time_range_enabled(1, false);
+        vis.set_time_range_enabled(2, false);
+        check_parity(&mut vis, &model, &format!("[{format_label}/{cat_label}] all off"));
+        for f0 in [false, true] {
+          for p0 in [false, true] {
+            for t0 in [false, true] {
+              for t1 in [false, true] {
+                for t2 in [false, true] {
+                  vis.set_filter_enabled(0, f0);
+                  vis.set_pin_enabled(0, p0);
+                  vis.set_time_range_enabled(0, t0);
+                  vis.set_time_range_enabled(1, t1);
+                  vis.set_time_range_enabled(2, t2);
+                  for (lvl_label, on) in [("levels on", true), ("all levels off", false)] {
+                    vis.set_level_enabled(Level::Debug, on);
+                    check_parity(
+                      &mut vis,
+                      &model,
+                      &format!("[{format_label}/{cat_label} f={f0} p={p0} t={t0}{t1}{t2} {lvl_label}]"),
+                    );
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
   }
 }
