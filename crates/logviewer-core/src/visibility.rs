@@ -1134,7 +1134,9 @@ mod tests {
 
   /// The cx4.4 criterion cache: the recompute builds one bitset per filter
   /// and per pin, and every bitset holds exactly the rows its matcher
-  /// selects (full raw line text, 1-based number — the naive membership).
+  /// selects over the parsed message field (§5/§7/§12 scoping, 1-based
+  /// number — the naive membership). The boundary-spanning pattern pins the
+  /// scope: a raw-scope leak anywhere in the bitset pass fails here.
   #[test]
   fn criterion_bitsets_hold_the_matcher_membership() {
     let model = generated_model(Format::Ksiva);
@@ -1142,6 +1144,9 @@ mod tests {
     let mut vis = all_categories(&model);
     vis.add_filter(Matcher::plain("message"));
     vis.add_filter(Matcher::plain("standalone"));
+    // Spans the level->message boundary: matches no message, so the
+    // membership oracle must hold the bitset empty against raw-scope leak.
+    vis.add_filter(Matcher::plain("LOG_DBG message"));
     vis.add_filter(Matcher::line_no(7));
     vis.add_pin(Matcher::line_no(11));
     vis.add_pin(Matcher::plain("message 4"));
@@ -1150,7 +1155,7 @@ mod tests {
       let mut out = Vec::new();
       for i in 0..model.line_count() as usize {
         let row = model.parsed_row(i).expect("row in range");
-        if matcher.matches(&model.line_text(i), row.line_no) {
+        if matcher.matches(row.message.as_str(), row.line_no) {
           out.push(row.line_no);
         }
       }
