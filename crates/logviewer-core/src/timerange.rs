@@ -9,7 +9,11 @@
 //! unit-start(X)..unit-end(Y); `X -` runs to EOF; `- Y` runs from file
 //! start. FR3 validity: hh<=23, mm<=59, ss<=59, mmm<=999; anything else is
 //! `Err`. Canonical display is always full `HH:MM:SS.mmm`, open ends render
-//! `start`/`EOF` and bounds join with an en-dash (U+2013). The renderer
+//! `start`/`EOF` and bounds join with an en-dash (U+2013). The canonical
+//! text is itself re-enterable input: the parser accepts the en-dash as an
+//! operand separator alongside the ASCII dash, and the words `start`/`EOF`
+//! (case-insensitive) as open-end bounds in operand position.
+//! The renderer
 //! below produces the argument of `:t` WITHOUT its literal — the IPC layer
 //! adds the prefix.
 
@@ -26,11 +30,14 @@ pub struct TimeRange {
 }
 
 impl TimeRange {
-  /// FR2: trim, strip ASCII spaces, split on `:`/`.` runs into 1-4
-  /// all-numeric segments per operand, expand by granularity (FR3 bounds).
+  /// FR2: trim, strip ASCII spaces, split on `-`/en-dash (U+2013) runs into
+  /// 1-2 operands (empty operand = open end, `start`/`EOF` words = the same
+  /// open ends), then expand each operand by granularity (FR3 bounds). The
+  /// canonical display text is therefore replayable:
+  /// `parse(parse(t).command_text()) == t`.
   pub fn parse(raw: &str) -> Result<TimeRange, String> {
     let compacted: String = raw.chars().filter(|c| *c != ' ').collect();
-    let parts: Vec<&str> = compacted.split('-').collect();
+    let parts: Vec<&str> = compacted.split(['-', '\u{2013}']).collect();
     let (a, b) = match parts.as_slice() {
       [a] => {
         if a.is_empty() {
@@ -82,10 +89,16 @@ fn fmt_ms(m: MsOfDay) -> String {
 }
 
 /// One operand -> (unit-start, unit-end) in ms of day. Empty piece = open
-/// end (`None`). Segments are 1-4 numbers split by `:`/`.` runs; expansion
+/// end (`None`), as are the canonical open-end words `start`/`EOF`
+/// (case-insensitive) — the side that resolves them is the operand's
+/// position: `a` => from = None (file start), `b` => to = None (EOF).
+/// Remaining pieces are 1-4 numbers split by `:`/`.` runs; expansion
 /// per granularity: 1=hour, 2=minute, 3=second, 4=exact point.
 fn operand_bounds(piece: &str) -> Result<Option<(u32, u32)>, String> {
   if piece.is_empty() {
+    return Ok(None);
+  }
+  if piece.eq_ignore_ascii_case("start") || piece.eq_ignore_ascii_case("eof") {
     return Ok(None);
   }
   let segs: Vec<&str> = piece.split([':', '.']).collect();
@@ -233,6 +246,52 @@ mod tests {
       TimeRange::parse("- 10.11").unwrap().command_text(),
       "start\u{2013}10:11:59.999"
     );
+  }
+
+  /// The core review finding: a panel row's canonical text IS a re-enterable
+  /// command. Reparsing `command_text()` output (en-dash U+2013 operand
+  /// separator, `start`/`EOF` open ends) must yield the same range AND the
+  /// same text again (round-trip stability).
+  #[test]
+  fn canonical_display_reparse_roundtrips() {
+    for input in ["10.10", "10.10.10 - 10.10.59", "10.10.10 -", "- 10.11"] {
+      let first = TimeRange::parse(input).expect("input should be valid");
+      let text = first.command_text();
+      let second = TimeRange::parse(&text)
+        .unwrap_or_else(|e| panic!("canonical {text:?} must re-parse: {e}"));
+      assert_eq!(second, first, "re-parsed {text:?} must equal the original");
+      assert_eq!(second.command_text(), text, "round trip must be stable for {text:?}");
+    }
+  }
+
+  #[test]
+  fn canonical_operand_words_parse_case_insensitively_and_mixed() {
+    // Open-end words are accepted in operand position, either case.
+    assert_eq!(
+      bounds("start\u{2013}10:11:59.999"),
+      bounds("START\u{2013}10:11:59.999")
+    );
+    assert_eq!(bounds("START\u{2013}10:11:59.999"), (None, Some(36_719_999)));
+    assert_eq!(
+      bounds("10:10:10.000\u{2013}eof"),
+      bounds("10:10:10.000\u{2013}EOF")
+    );
+    assert_eq!(bounds("10:10:10.000\u{2013}eof"), (Some(36_610_000), None));
+    // Mixed input: an exact display point on one side, the word on the other.
+    assert_eq!(bounds("10:10:00.000\u{2013}EOF"), (Some(36_600_000), None));
+    // En-dash is just the operand separator: canonical text without a
+    // `:t ` prefix parses directly (into exactly the range it rendered from).
+    assert_eq!(
+      bounds("10:10:00.000\u{2013}10:10:59.999"),
+      bounds("10.10") // bare minute -> the canonical pair above
+    );
+    // The bare word forms stay invalid: "-" alone is, and so is a word with
+    // no counterpart (it would resolve both ends to the same open side).
+    for bad in ["start", "EOF", "eof\u{2013}start"] {
+      assert!(TimeRange::parse(bad).is_err(), "{bad:?} must be rejected");
+    }
+    // Word-looking non-bounds stay rejected.
+    assert!(TimeRange::parse("startx\u{2013}10.11").is_err());
   }
 
   #[test]
