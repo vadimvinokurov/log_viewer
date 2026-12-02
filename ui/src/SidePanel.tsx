@@ -104,7 +104,7 @@ export function SidePanel({
       >
         <button
           type="button"
-          className="btn side-foot-btn"
+          className="bar-btn side-foot-btn"
           data-testid="save-fhp"
           onClick={onSaveFhp}
         >
@@ -112,7 +112,7 @@ export function SidePanel({
         </button>
         <button
           type="button"
-          className="btn side-foot-btn"
+          className="bar-btn side-foot-btn"
           data-testid="load-fhp"
           onClick={onLoadFhp}
         >

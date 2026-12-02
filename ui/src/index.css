@@ -604,6 +604,23 @@ body {
   z-index: 10;
 }
 
+/* §10.2 FHP presets: the sidebar's constant footer. `margin-top: auto` pins
+   it to the panel bottom on every tab (list tabs don't grow); the two
+   buttons share the row equally, styled exactly like the §11.1 bar buttons
+   (.bar-btn, Open/Reload's class). */
+.side-foot {
+  margin-top: auto;
+  border-top: 1px solid var(--border);
+  padding: 6px 8px;
+  display: flex;
+  gap: 6px;
+}
+
+.side-foot .bar-btn {
+  flex: 1;
+  text-align: center;
+}
+
 /* ============ find bar (§8, bead 2wu.1) — classes copied verbatim from
    docs/UI_DESIGN.html "Find bar — Ctrl+F, floats top-right"; the --on-accent
    token and the dock placement are added from the same source's Tokens. */
