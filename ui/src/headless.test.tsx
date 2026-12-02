@@ -740,4 +740,38 @@ describe("headless time-range flow (§7, spec 2026-12-03)", () => {
     expect(failed.visibility!.timeRanges).toEqual([]);
     expect(failed.visibility!.visibleCount).toBe(40);
   });
+
+  it("removeTimeRange(0) deletes one of two ranges — ids shift down, the visible count follows", async () => {
+    const { stub } = timeScenario();
+    (window as unknown as Record<string, unknown>).__ipcStub = stub;
+    vi.resetModules();
+    const { installHeadlessConsole } = await import("./headless");
+    installHeadlessConsole();
+    const headless = (window as unknown as Record<string, unknown>)
+      .__headless as Headless;
+
+    await headless.load("/tmp/log.txt");
+
+    // Two ranges: [36_610_000 .. 36_612_999] → rows 21..26 and
+    // [36_615_000 .. 36_617_999] → rows 31..36 (6 rows each, disjoint).
+    await headless.executeCommand(":t 10.10.10 - 10.10.12");
+    await headless.executeCommand(":t 10.10.15 - 10.10.17");
+    const before = headless.state();
+    expect(before.visibility!.timeRanges).toEqual([
+      { id: 0, command: ":t 10:10:10.000–10:10:12.999", enabled: true },
+      { id: 1, command: ":t 10:10:15.000–10:10:17.999", enabled: true },
+    ]);
+    expect(before.visibility!.visibleCount).toBe(12);
+    expect(before.error).toBeNull();
+
+    // ---- removal is by id; the survivor re-numbers to 0 and the
+    // visible count narrows to the remaining range alone ----
+    await headless.removeTimeRange(0);
+    const after = headless.state();
+    expect(after.visibility!.timeRanges).toEqual([
+      { id: 0, command: ":t 10:10:15.000–10:10:17.999", enabled: true },
+    ]);
+    expect(after.visibility!.visibleCount).toBe(6);
+    expect(after.error).toBeNull();
+  });
 });
