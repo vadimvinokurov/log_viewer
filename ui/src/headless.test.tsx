@@ -188,7 +188,13 @@ type Headless = {
       };
     } | null;
     selection: { selected: number[]; anchor: number | null };
-    visibility: { visibleCount: number } | null;
+    /** §7: the visibility copy carries the normalized time ranges (Task 4
+     *  plumbing); error is the footer slot (load-error channel). */
+    visibility: {
+      visibleCount: number;
+      timeRanges: { id: number; command: string; enabled: boolean }[];
+    } | null;
+    error: string | null;
   };
   load: (path: string) => Promise<unknown>;
   select: (index: number, kind: "click" | "toggle" | "range") => unknown;
@@ -199,6 +205,12 @@ type Headless = {
   saveFhp: () => Promise<unknown>;
   loadFhp: () => Promise<unknown>;
   toggleCategory: (path: string, on: boolean) => Promise<unknown>;
+  /** §7 (design 2026-12-03): the time-area RPC the flow drives. */
+  addTimeRange: (raw: string) => Promise<unknown>;
+  toggleTimeRange: (id: number, on: boolean) => Promise<unknown>;
+  removeTimeRange: (id: number) => Promise<unknown>;
+  /** §13 submit path entry. */
+  executeCommand: (text: string) => Promise<unknown>;
   scrollToRow: (lineNo: number) => unknown;
   wheel: (deltaY?: unknown, ts?: unknown) => void;
   viewport: () => {
@@ -533,5 +545,199 @@ describe("headless FHP preset flow (§10.2)", () => {
     expect(snap.visibility.filters.map((f) => f.pattern)).toEqual(["from-preset"]);
     expect(snap.visibility.pins.map((p) => p.pattern)).toEqual(["pin1"]);
     expect(snap.visibility.highlights.map((h) => h.colorIndex)).toEqual([4]);
+  });
+});
+
+// ---- §7 time ranges (design 2026-12-03): the text RPC drives the real
+// console end-to-end — :t add, toggle off, :rmt clear, invalid surface ----
+
+describe("headless time-range flow (§7, spec 2026-12-03)", () => {
+  /** RAW stub with a real-shaped in-memory time-range model. Rows sit
+   *  500 ms apart from 10:10:00.000, so the FR2 range `10.10.10 -
+   *  10.10.12` covers exactly ms-of-day [36_610_000, 36_612_999] → rows
+   *  21..26 (6 of 40). The stub parser mirrors the core's FR2/FR3 rules
+   *  (timerange.rs): separators, bucket expansion, canonical rendering
+   *  with the en-dash and the ":t " prefix added at the DTO boundary. */
+  function timeScenario() {
+    const ROWS = 40;
+    const msOfDay = (line: number): number => 36_600_000 + (line - 1) * 500;
+    type ModelRange = {
+      id: number;
+      command: string;
+      enabled: boolean;
+      from: number | null;
+      to: number | null;
+    };
+    const time_ranges: ModelRange[] = [];
+    const fmt = (ms: number): string =>
+      `${String(Math.floor(ms / 3_600_000)).padStart(2, "0")}:${String(
+        Math.floor(ms / 60_000) % 60,
+      ).padStart(2, "0")}:${String(Math.floor(ms / 1_000) % 60).padStart(2, "0")}.${String(
+        ms % 1_000,
+      ).padStart(3, "0")}`;
+    /** Core FR2/FR3 mirror: parse → {from, to, text} or throws the Err
+     *  string (the Tauri invoke rejects with the same string). */
+    const parseTimeRange = (raw: string): { from: number | null; to: number | null; text: string } => {
+      const compacted = raw.replaceAll(" ", "");
+      const parts = compacted.split("-");
+      const [a, b] = parts.length === 1 ? [parts[0]!, parts[0]!] : [parts[0]!, parts[1]!];
+      const bounds = (piece: string): [number, number] | null => {
+        if (piece === "") return null;
+        const segs = piece.split(/[:.]/);
+        if (segs.length > 4) throw `too many segments in "${piece}"`;
+        const vals = segs.map((seg) => {
+          if (seg === "" || !/^\d+$/.test(seg)) throw `segment of "${piece}" is not a number`;
+          return Number(seg);
+        });
+        const [h, m, sec, frac] = [vals[0] ?? 0, vals[1] ?? 0, vals[2] ?? 0, vals[3] ?? 0];
+        if (h > 23 || m > 59 || sec > 59) throw `value out of range in "${piece}"`;
+        const ms =
+          segs.length === 4
+            ? frac * 10 ** (3 - segs[3]!.length)
+            : 0;
+        if (segs.length === 4 && segs[3]!.length > 3)
+          throw `milliseconds of "${piece}" exceed display precision`;
+        const base = h * 3_600_000 + m * 60_000 + sec * 1_000 + ms;
+        const span = [3_599_999, 59_999, 999, 0][segs.length - 1]!;
+        return [base, base + span];
+      };
+      const fa = bounds(a);
+      const fb = bounds(b);
+      if (fa === null && fb === null) throw "no operands";
+      if (fa !== null && fb !== null && fa[0] > fb[0]) throw "upper time bound precedes lower bound";
+      const en = "–";
+      const text =
+        fa !== null && fb !== null
+          ? `${fmt(fa[0])}${en}${fmt(fb[1])}`
+          : fb !== null
+            ? `start${en}${fmt(fb[1])}`
+            : `${fmt(fa![0])}${en}EOF`;
+      return { from: fa?.[0] ?? null, to: fb?.[1] ?? null, text };
+    };
+    const visible = (): number => {
+      const active = time_ranges.filter((t) => t.enabled);
+      if (active.length === 0) return ROWS;
+      return Array.from({ length: ROWS }, (_, i) => msOfDay(i + 1)).filter((ms) =>
+        active.some((t) => (t.from === null || ms >= t.from) && (t.to === null || ms <= t.to)),
+      ).length;
+    };
+    const snapshot = (): VisibilitySnapshotDto => ({
+      visible_count: visible(),
+      levels: ["critical", "error", "warning", "msg", "debug", "trace"].map((level, i) => ({
+        level, enabled: true, count: ROWS - i,
+      })),
+      filters: [],
+      pins: [],
+      time_ranges: time_ranges.map(({ id, command, enabled }) => ({ id, command, enabled })),
+      categories_enabled: [],
+      highlights: [],
+    });
+    const rangeCheck = (id: number): ModelRange => {
+      if (!Number.isInteger(id) || id < 0 || id >= time_ranges.length) {
+        throw `time_ranges: id ${id} out of range`;
+      }
+      return time_ranges[id]!;
+    };
+    return {
+      stub: {
+        pickFile: async () => null,
+        loadFile: async () => ({
+          format: "plain", line_count: ROWS, size_bytes: 1024, categories: [], levels: [], load_ms: 0,
+        }),
+        getRows: async (offset: number, limit: number) =>
+          Array.from({ length: ROWS }, (_, i) => rawRow(i + 1)).slice(offset, offset + limit),
+        addTimeRange: async (raw: string) => {
+          const r = parseTimeRange(raw);
+          time_ranges.push({
+            id: time_ranges.length, command: `:t ${r.text}`, enabled: true,
+            from: r.from, to: r.to,
+          });
+          return null;
+        },
+        setTimeRangeEnabled: async (id: number, on: boolean) => {
+          rangeCheck(id).enabled = on;
+          return null;
+        },
+        removeTimeRange: async (id: number) => {
+          rangeCheck(id);
+          time_ranges.splice(id, 1);
+          time_ranges.forEach((t, i) => { t.id = i; });
+          return null;
+        },
+        clearTimeRanges: async () => {
+          time_ranges.length = 0;
+          return null;
+        },
+        visibilitySnapshot: async () => snapshot(),
+        transitionFrame: async () => {
+          throw new Error("no transitions in this scenario");
+        },
+        addFilter: async () => null,
+        setFilterEnabled: async () => null,
+        removeFilter: async () => null,
+        addPin: async () => null,
+        setPinEnabled: async () => null,
+        removePin: async () => null,
+        clearPins: async () => null,
+        clearFilters: async () => null,
+        setLevelEnabled: async () => null,
+        setCategoryEnabled: async () => null,
+        setCategoriesBulk: async () => null,
+        searchVisible: async () => ({ total: 0, positions: [] }),
+      } satisfies Partial<RawIpc> & Record<string, unknown> as unknown as RawIpc,
+    };
+  }
+
+  it(":t add narrows the snapshot with the canonical command; toggle off restores; :rmt empties; :t 99.99 surfaces an error", async () => {
+    const { stub } = timeScenario();
+    (window as unknown as Record<string, unknown>).__ipcStub = stub;
+    vi.resetModules();
+    const { installHeadlessConsole } = await import("./headless");
+    installHeadlessConsole();
+    const headless = (window as unknown as Record<string, unknown>)
+      .__headless as Headless;
+
+    await headless.load("/tmp/log.txt");
+    const full = headless.state().visibility!;
+    expect(full.visibleCount).toBe(40);
+    expect(full.timeRanges).toEqual([]);
+
+    // ---- add: the flexible operand goes to the backend VERBATIM, the
+    // canonical ":t …" string comes back in the snapshot (FR3) ----
+    await headless.executeCommand(":t 10.10.10 - 10.10.12");
+    const narrowed = headless.state();
+    expect(narrowed.visibility!.visibleCount).toBe(6);
+    expect(narrowed.visibility!.timeRanges).toEqual([
+      { id: 0, command: ":t 10:10:10.000–10:10:12.999", enabled: true },
+    ]);
+    // No error on the success path.
+    expect(narrowed.error).toBeNull();
+
+    // ---- toggle off: the range stops filtering, the count restores ----
+    await headless.toggleTimeRange(0, false);
+    const off = headless.state();
+    expect(off.visibility!.visibleCount).toBe(40);
+    expect(off.visibility!.timeRanges).toEqual([
+      { id: 0, command: ":t 10:10:10.000–10:10:12.999", enabled: false },
+    ]);
+
+    // ---- toggle back on: narrowing applies again (symmetry) ----
+    await headless.toggleTimeRange(0, true);
+    expect(headless.state().visibility!.visibleCount).toBe(6);
+
+    // ---- :rmt clears the area wholesale; the list is empty ----
+    await headless.executeCommand(":rmt");
+    const cleared = headless.state();
+    expect(cleared.visibility!.timeRanges).toEqual([]);
+    expect(cleared.visibility!.visibleCount).toBe(40);
+    expect(cleared.error).toBeNull();
+
+    // ---- invalid operand: the backend Err surfaces through the error
+    // channel, NOTHING was sent before it and the list is unchanged ----
+    await headless.executeCommand(":t 99.99");
+    const failed = headless.state();
+    expect(failed.error).toBe('value out of range in "99.99"');
+    expect(failed.visibility!.timeRanges).toEqual([]);
+    expect(failed.visibility!.visibleCount).toBe(40);
   });
 });

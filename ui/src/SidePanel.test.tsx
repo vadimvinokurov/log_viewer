@@ -35,14 +35,14 @@ function baseProps(overrides: Partial<SidePanelProps> = {}): SidePanelProps {
 }
 
 describe("SidePanel (rhl.2, §10.1)", () => {
-  it("renders the 4 tabs in the designed order with the active one marked", () => {
+  it("renders the 5 tabs in the designed order with the active one marked", () => {
     const { container } = render(createElement(SidePanel, baseProps()));
     const tabs = Array.from(container.querySelectorAll(".tabs span"));
     expect(tabs.map((el) => el.textContent)).toEqual([
-      "Categories", "Filters", "Highlights", "Pinned",
+      "Categories", "Filters", "Highlights", "Pinned", "Time",
     ]);
     expect(tabs.map((el) => el.classList.contains("on"))).toEqual([
-      true, false, false, false,
+      true, false, false, false, false,
     ]);
   });
 

@@ -37,6 +37,13 @@ export function installHeadlessConsole(): () => void {
     addFilter: (mode: string, pattern: string) => console_.addFilter(mode, pattern),
     toggleFilter: (id: number, on: boolean) => console_.toggleFilter(id, on),
     removeFilter: (id: number) => console_.removeFilter(id),
+    /** §7 time ranges (design 2026-12-03): symmetric with the filters. The
+     *  flexible operand goes to the backend VERBATIM; the canonical ":t …"
+     *  command string comes back in the snapshot (ids 0-based, filters'
+     *  convention). The wholesale clear is the :rmt command. */
+    addTimeRange: (raw: string) => console_.addTimeRange(raw),
+    toggleTimeRange: (id: number, on: boolean) => console_.toggleTimeRange(id, on),
+    removeTimeRange: (id: number) => console_.removeTimeRange(id),
     /** §12 pins (q1f.1): the RPC is symmetric with filters; pin/unpin the
      *  current selection (unpin optionally takes the selection's line
      *  numbers from the menu's row cache), clear_pins is :rmp. */

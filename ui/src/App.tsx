@@ -15,6 +15,7 @@ import { CategoriesTab } from "./CategoriesTab.tsx";
 import { FiltersTab } from "./FiltersTab.tsx";
 import { PinnedTab } from "./PinnedTab.tsx";
 import { HighlightsTab } from "./HighlightsTab.tsx";
+import { TimeTab } from "./TimeTab.tsx";
 import { SearchPanel } from "./SearchPanel.tsx";
 import { UpdateBanner } from "./UpdateBanner.tsx";
 import { CmdLine } from "./CmdLine.tsx";
@@ -307,6 +308,15 @@ export default function App() {
                   onToggle={(id, on) => void console_.setHighlightEnabled(id, on)}
                   onColor={(id, hex) => void console_.setHighlightColor(id, hex)}
                   onRemove={(id) => void console_.removeHighlight(id)}
+                />
+              ),
+              // §7 (design 2026-12-03): the fifth tab mirrors the snapshot's
+              // time_ranges; row anatomy identical to the filters.
+              time: (
+                <TimeTab
+                  items={state.visibility?.timeRanges ?? []}
+                  onToggle={(id, on) => void console_.toggleTimeRange(id, on)}
+                  onRemove={(id) => void console_.removeTimeRange(id)}
                 />
               ),
             }}

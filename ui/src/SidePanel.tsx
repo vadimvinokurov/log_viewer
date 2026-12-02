@@ -1,5 +1,5 @@
-//! Side panel shell (FUNCTIONAL_SPEC §10.1, bead rhl.2): the 4-tab strip
-//! (Categories | Filters | Highlights | Pinned), Ctrl+B collapse and the
+//! Side panel shell (FUNCTIONAL_SPEC §10.1, bead rhl.2): the 5-tab strip
+//! (Categories | Filters | Highlights | Pinned | Time), Ctrl+B collapse and the
 //! draggable splitter (width clamped by the reducer, 180-480 px). The panel
 //! is furniture, not a mode — it stands open with the file (§10.1).
 //! Presentational: state and actions come in as props; App wires the console.
@@ -30,6 +30,7 @@ const TAB_LABELS: readonly { tab: PanelTab; label: string }[] = [
   { tab: "filters", label: "Filters" },
   { tab: "highlights", label: "Highlights" },
   { tab: "pinned", label: "Pinned" },
+  { tab: "time", label: "Time" },
 ];
 
 /** Global Ctrl+B / Cmd+B listener (§10.1: collapses/expands the panel).
