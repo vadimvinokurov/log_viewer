@@ -188,6 +188,10 @@
   .tree .row.off { opacity: .45; }
   .tree .indent1 { padding-left: 26px; }
   .tree .indent2 { padding-left: 40px; }
+  /* all/none toolbar: Save-FHP style buttons pinned to the tree top, under the filter (owner, 2026-12-03) */
+  .tree-toolbar { margin: 6px 8px 0; display: flex; gap: 6px; align-items: center; }
+  .tree-toolbar .btn { flex: 1; text-align: center; }
+  .tree-toolbar .fold { flex: none; }
   .tree-search { margin: 10px 12px 0; display: flex; gap: 6px; align-items: center; }
   .tree-search input {
     flex: 1 1 auto; min-width: 0; border: none; border-radius: 8px; background: var(--chrome-2);
@@ -413,10 +417,13 @@
           <div class="tabs"><span class="on">Categories</span><span>Filters</span><span>Highlights</span><span>Pinned</span></div>
           <div class="tree-search">
             <input type="text" placeholder="Filter tree" aria-label="Filter tree">
-            <span class="fold" role="button" tabindex="0" aria-label="Expand all"><svg width="13" height="8" viewBox="0 0 9 6" aria-hidden="true" style="width:13px;height:8px"><path d="M1 1l3.5 3.5L8 1" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+          </div>
+          <div class="tree-toolbar">
+            <span class="btn" role="button" tabindex="0" title="Show all categories">Show all</span>
+            <span class="btn" role="button" tabindex="0" title="Hide all categories">Hide all</span>
+            <span class="fold" role="button" tabindex="0" aria-label="Expand / collapse child categories"><svg width="13" height="8" viewBox="0 0 9 6" aria-hidden="true" style="width:13px;height:8px"><path d="M1 1l3.5 3.5L8 1" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
           </div>
           <div class="tree grow">
-            <div class="row"><span class="tw">▾</span><input type="checkbox" class="cb-part" checked><span class="nm">All</span><span class="ct">6.4M</span></div>
             <div class="row"><span class="tw">▾</span><input type="checkbox" checked><span class="nm">app</span><span class="ct">812k</span></div>
             <div class="row indent1"><span class="tw">▸</span><input type="checkbox" checked><span class="nm">main</span><span class="ct">34k</span></div>
             <div class="row indent1"><span class="tw">▾</span><input type="checkbox" checked><span class="nm">config</span><span class="ct">778k</span></div>
@@ -516,8 +523,9 @@
   <h2>Categories panel</h2>
   <p class="note" id="catnote">The Categories tab of the sidebar on its own (§10). Every checkbox state is shown:
   checked, unchecked, and the parent "partially enabled" tick; disabled categories are dimmed and take
-  their whole subtree with them. The toggle beside the search field is expand-all / collapse-all
-  (except root nodes); expansion state survives tree rebuilds. Right — the tree under an active
+  their whole subtree with them. The toolbar under the filter field replaces the old All-row checkbox:
+  Show all / Hide all enable or disable every category at once (Save-FHP / Load-FHP button style), and the
+  arrow beside them is the expand / collapse toggle for child categories. Right — the tree under an active
   search: a node stays visible if it matches or has a matching descendant, and the tree expands fully
   while the search is on. The third frame shows a list tab (§10.1) — checkbox, command text, delete
   <code>✕</code>; the same anatomy holds for Filters, Highlights and Pinned.</p>
@@ -526,10 +534,13 @@
       <div class="tabs"><span class="on">Categories</span><span>Filters</span><span>Highlights</span><span>Pinned</span></div>
       <div class="tree-search">
         <input type="text" placeholder="Filter tree" aria-label="Filter tree">
-        <span class="fold" role="button" tabindex="0" aria-label="Expand all"><svg width="13" height="8" viewBox="0 0 9 6" aria-hidden="true" style="width:13px;height:8px"><path d="M1 1l3.5 3.5L8 1" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+      </div>
+      <div class="tree-toolbar">
+        <span class="btn" role="button" tabindex="0" title="Show all categories">Show all</span>
+        <span class="btn" role="button" tabindex="0" title="Hide all categories">Hide all</span>
+        <span class="fold" role="button" tabindex="0" aria-label="Expand / collapse child categories"><svg width="13" height="8" viewBox="0 0 9 6" aria-hidden="true" style="width:13px;height:8px"><path d="M1 1l3.5 3.5L8 1" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
       </div>
       <div class="tree grow">
-        <div class="row"><span class="tw">▾</span><input type="checkbox" class="cb-part" checked><span class="nm">All</span></div>
         <div class="row"><span class="tw">▾</span><input type="checkbox" checked><span class="nm">app</span></div>
         <div class="row indent1"><span class="tw">▸</span><input type="checkbox" checked><span class="nm">main</span></div>
         <div class="row indent1"><span class="tw">▾</span><input type="checkbox" checked><span class="nm">config</span></div>
@@ -548,10 +559,13 @@
       <div class="tabs"><span class="on">Categories</span><span>Filters</span><span>Highlights</span><span>Pinned</span></div>
       <div class="tree-search">
         <input type="text" value="db" aria-label="Filter tree with query db">
-        <span class="fold" role="button" tabindex="0" aria-label="Expand all"><svg width="13" height="8" viewBox="0 0 9 6" aria-hidden="true" style="width:13px;height:8px"><path d="M1 1l3.5 3.5L8 1" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+      </div>
+      <div class="tree-toolbar">
+        <span class="btn" role="button" tabindex="0" title="Show all categories">Show all</span>
+        <span class="btn" role="button" tabindex="0" title="Hide all categories">Hide all</span>
+        <span class="fold" role="button" tabindex="0" aria-label="Expand / collapse child categories"><svg width="13" height="8" viewBox="0 0 9 6" aria-hidden="true" style="width:13px;height:8px"><path d="M1 1l3.5 3.5L8 1" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
       </div>
       <div class="tree grow">
-        <div class="row"><span class="tw">▾</span><input type="checkbox" class="cb-part" checked><span class="nm">All</span></div>
         <div class="row"><span class="tw">▾</span><input type="checkbox" class="cb-part" checked><span class="nm"><b>db</b></span></div>
         <div class="row indent1"><span class="tw">▾</span><input type="checkbox" checked><span class="nm"><b>db</b>/pool</span></div>
         <div class="row indent2"><span class="tw">·</span><input type="checkbox" checked><span class="nm">readonly</span></div>
