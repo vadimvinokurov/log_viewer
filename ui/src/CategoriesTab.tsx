@@ -193,14 +193,15 @@ export function CategoriesTab(props: CategoriesTabProps): ReactElement {
         >
           {/* native chevron glyph (2026-11-25 mock decision), not a text
               triangle: the mono "▾" read as a cramped box inside the 24px
-              chrome button. State mirror (owner, 2026-12-03): everything
-              expanded points down, a collapsed tree flips the chevron up. */}
+              chrome button. Disclosure convention (owner, 2026-12-03
+              "наоборот"): collapsed tree points down (the click will
+              expand), everything expanded flips the chevron up. */}
           <svg
             width={13}
             height={8}
             viewBox="0 0 9 6"
             aria-hidden="true"
-            style={{ transform: everythingExpanded ? undefined : "rotate(180deg)" }}
+            style={{ transform: everythingExpanded ? "rotate(180deg)" : undefined }}
           >
             <path
               d="M1 1l3.5 3.5L8 1"
