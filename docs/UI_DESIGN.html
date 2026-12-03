@@ -272,6 +272,44 @@
   .cmd:focus-within { border-color: var(--accent); }
   .cmd input { flex: 1; min-width: 0; border: none; outline: none; background: transparent; color: var(--ink); font: inherit; }
 
+  /* ============ help pop-up (§13, 2026-12-03) ============ */
+  /* round "?" beside the command line; hover opens the panel, leaving
+     the button's zone closes it */
+  .help-btn {
+    flex: none; width: 24px; height: 24px; border-radius: 12px; cursor: default;
+    display: inline-flex; align-items: center; justify-content: center;
+    background: var(--chrome-2); color: var(--ink);
+    font: 600 12px/1 var(--font-sans);
+  }
+  .help-btn:hover { filter: brightness(.96); }
+  .help-pop {
+    flex: none; position: absolute; right: 0; bottom: 32px;
+    width: 700px; padding: 14px 16px 14px; border-radius: 12px;
+    background: var(--surface); border: 1px solid var(--border-strong);
+    box-shadow: 0 12px 32px rgba(9, 18, 28, .18), 0 2px 6px rgba(9, 18, 28, .12);
+  }
+  .help-grid { display: grid; grid-template-columns: 1fr 1fr; column-gap: 28px; }
+  .help-foot { border-top: 1px solid var(--border); margin-top: 12px; padding-top: 10px; }
+  .help-sub { margin: -2px 0 6px; color: var(--dim); font: 400 11.5px/1.4 var(--font-sans); }
+  .help-cap {
+    margin: 12px 0 4px; color: var(--muted);
+    font: 600 11px/1 var(--font-sans); letter-spacing: .04em; text-transform: uppercase;
+  }
+  .help-cap:first-child { margin-top: 0; }
+  .help-row { display: flex; gap: 10px; align-items: baseline; padding: 2px 0; }
+  .help-row code {
+    flex: none; width: 130px; box-sizing: border-box;
+    font: 500 11px/1.3 var(--font-mono); color: var(--ink);
+    background: var(--chrome-2); border-radius: 4px; padding: 2px 6px;
+  }
+  .help-row span { color: var(--muted); font: 400 12px/1.45 var(--font-sans); }
+  .help-row.wide code, .help-row code.wide { width: auto; min-width: 130px; }
+  .help-row kbd {
+    font: 500 10.5px/1.3 var(--font-mono); color: var(--ink);
+    border: 1px solid var(--border); border-bottom-width: 2px; border-radius: 4px;
+    padding: 1px 5px; background: var(--chrome);
+  }
+
   .levels { display: flex; gap: 4px; }
   .lv {
     display: inline-flex; align-items: center; gap: 6px; height: 24px; padding: 0 8px;
@@ -447,6 +485,7 @@
         <span class="btn" role="button" tabindex="0">Open</span>
         <span class="btn" role="button" tabindex="0">Reload</span>
         <span class="cmd"><span style="flex:1"></span></span>
+        <span class="help-btn" title="Command help">?</span>
         <div class="levels">
           <span class="lv crt"><i></i><span>CRT</span><span class="n">3</span></span>
           <span class="lv err"><i></i><span>ERR</span><span class="n">172</span></span>
@@ -503,6 +542,7 @@
         <span class="btn" role="button" tabindex="0">Open</span>
         <span class="btn" role="button" tabindex="0">Reload</span>
         <span class="cmd"><span style="flex:1"></span></span>
+        <span class="help-btn" title="Command help">?</span>
         <div class="levels">
           <span class="lv crt"><i></i><span>CRT</span><span class="n">3</span></span>
           <span class="lv err"><i></i><span>ERR</span><span class="n">172</span></span>
@@ -611,6 +651,63 @@
       <h3>Command line — <kbd>:</kbd> focuses from the table (§13)</h3>
       <div class="floatbox" style="justify-content:center;border:1px dashed var(--border-strong);border-radius:12px;min-height:96px;background:var(--chrome)">
         <div class="cmd" style="width:min(480px,100%)"><span style="color:var(--ink)">:hs timeout</span><span style="width:1.5px;height:15px;background:var(--accent);margin-left:1px"></span></div>
+      </div>
+    </div>
+    <div style="flex:none;width:100%">
+      <h3>Help pop-up — hover the <span class="help-btn" style="width:20px;height:20px;font-size:11px">?</span> (§13), leaving its zone closes it (§13, 2026-12-03)</h3>
+      <div class="floatbox" style="flex:none;width:100%;box-sizing:border-box;position:relative;border:1px dashed var(--border-strong);border-radius:12px;min-height:400px;background:var(--bg);align-items:flex-end;justify-content:center;padding-bottom:0">
+        <div class="help-pop" style="position:static;margin-bottom:10px">
+          <div class="help-grid">
+            <div>
+              <div class="help-cap">Filters</div>
+              <div class="help-row"><code>:f "timeout"</code><span>plain substring filter</span></div>
+              <div class="help-row"><code>:fr "err\d+$"</code><span>regex filter</span></div>
+              <div class="help-row"><code>:fs ("au" OR "lo")</code><span>simple-query filter — §6 below</span></div>
+              <div class="help-row"><code>:fn 12034</code><span>filter to a single line number</span></div>
+              <div class="help-row"><code>:rmf</code><span>clear all filters</span></div>
+              <div class="help-cap">Pinned</div>
+              <div class="help-row"><code>:p "retry"</code><span>pin rows by plain substring</span></div>
+              <div class="help-row"><code>:pr "retry \d/5"</code><span>pin rows by regex</span></div>
+              <div class="help-row"><code>:ps "retry" AND NOT "ok"</code><span>pin rows by simple query</span></div>
+              <div class="help-row"><code>:pn 512</code><span>pin a single line number</span></div>
+              <div class="help-row"><code>:rmp</code><span>clear all pins</span></div>
+            </div>
+            <div>
+              <div class="help-cap">Highlights</div>
+              <div class="help-row"><code>:h "GET /v1"</code><span>plain substring highlight</span></div>
+              <div class="help-row"><code>:hr "\d+ms$"</code><span>regex highlight</span></div>
+              <div class="help-row"><code>:hs "error" AND NOT "ok"</code><span>simple-query highlight</span></div>
+              <div class="help-row"><code>:hn 512</code><span>highlight a single line number</span></div>
+              <div class="help-row"><code>:rmh</code><span>clear all highlights</span></div>
+              <div class="help-cap">Time ranges</div>
+              <div class="help-row"><code>:t 10:00–11:05</code><span>time span for the Time tab (§7, verbatim operand)</span></div>
+              <div class="help-row"><code>:rmt</code><span>clear all ranges</span></div>
+              <div class="help-cap">System</div>
+              <div class="help-row"><code>:check-updates</code><span>run the manual update check</span></div>
+            </div>
+          </div>
+          <div class="help-foot">
+            <div class="help-cap">Simple query</div>
+            <div class="help-sub">matched against the Message field · <code>OR</code> &lt; <code>AND</code> &lt; <code>NOT</code> · case-insensitive</div>
+            <div class="help-row"><code class="wide">"error" AND "timeout"</code><span>both substrings must hit the message</span></div>
+            <div class="help-row"><code class="wide">NOT "info"</code><span>rows containing "info" are excluded</span></div>
+            <div class="help-row"><code class="wide">("auth" OR "login") AND "failed"</code><span>parentheses group</span></div>
+          </div>
+          <div class="help-foot" style="border:none;margin-top:0;padding-top:4px">
+            <div class="help-cap">Hotkeys</div>
+            <div class="help-grid" style="row-gap:0">
+              <div class="help-row"><code class="wide"><kbd>:</kbd></code><span>focus the command line from the table</span></div>
+              <div class="help-row"><code class="wide"><kbd>Enter</kbd></code><span>submit · <kbd>Esc</kbd> clears the field</span></div>
+              <div class="help-row"><code class="wide"><kbd>↑</kbd> <kbd>↓</kbd></code><span>recall the command history</span></div>
+              <div class="help-row"><code class="wide"><kbd>Ctrl+B</kbd></code><span>sidebar Categories on/off</span></div>
+              <div class="help-row"><code class="wide"><kbd>Ctrl+F</kbd></code><span>find bar · <kbd>Esc</kbd> closes it</span></div>
+            </div>
+          </div>
+        </div>
+        <div class="bbar" style="position:relative;border-radius:8px 8px 0 0;min-width:min(480px,92%);justify-content:flex-end;box-shadow:0 -6px 14px rgba(9,18,28,.06)">
+          <span class="cmd"><span style="flex:1"></span></span>
+          <span class="help-btn">?</span>
+        </div>
       </div>
     </div>
     <div>
