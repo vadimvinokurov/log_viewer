@@ -249,11 +249,15 @@ body {
 
 /* Owner 2026-12-03 ("без прокрутки, расширь"): the card grows wide instead
    of tall — four command columns + full-width footers stay within ~460px,
-   so no inner scrolling. */
+   so no inner scrolling.
+   Owner 2026-12-03 ("главное чтобы влезло"): the panel anchors to the
+   window's right edge above the bottom bar (position: fixed), not to the
+   button — an 880px card mid-bar would stick out of the window. The panel
+   stays a .help-wrap descendant, so the hover chain and closing still work. */
 .help-pop {
-  position: absolute;
-  right: 0;
-  bottom: calc(100% - 6px);
+  position: fixed;
+  right: 10px;
+  bottom: 44px;
   width: min(880px, 94vw);
   padding: 14px 16px;
   border: 1px solid var(--border-strong);
