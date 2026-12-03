@@ -19,7 +19,10 @@
 //! after the events stop (the closed-form integral, so a dt-lumped rAF tick
 //! equals continuous decay), and hitting either edge stops the animation —
 //! no rubber-banding is emulated (the native behavior the engine had at the
-//! old clamp, minus the cap).
+//! old clamp, minus the cap). The device is classified per VS Code
+//! (MouseWheelClassifier route, wheelClassifier.ts): a physical mouse wheel
+//! gets discrete 1:1 steps with NO glide tail (velocity 0, animating off);
+//! the momentum tail exists for continuous streams (trackpad) only.
 
 import { ROW_HEIGHT_PX, TABLE_HEADER_PX } from "./viewportAnchoring";
 
@@ -90,16 +93,24 @@ export function setTopPx(s: ScrollState, px: number, g: ScrollViewport): ScrollS
 
 /** One wheel event: integrate the delta 1:1 (the pressed-wheel feel stays
  *  native), update the momentum estimate from the event gap, and keep
- *  gliding — except at an edge, where the old engine also just stopped. */
+ *  gliding — except at an edge, where the old engine also just stopped.
+ *  The `physicalWheel` verdict (the WheelClassifier route, log_viewer2-40e)
+ *  makes the gesture discrete: the tick applies 1:1 and the momentum is
+ *  dead — a real mouse wheel glides nowhere; the glide below serves
+ *  continuous streams (trackpad) only. */
 export function applyWheel(
   s: ScrollState,
   deltaY: number,
   deltaMode: number,
   tsMs: number,
   g: ScrollViewport,
+  physicalWheel: boolean,
 ): ScrollState {
   const px = deltaMode === 1 ? deltaY * LINE_DELTA_PX : deltaY;
   const topPx = clampTop(s.topPx + px, g);
+  if (physicalWheel) {
+    return { topPx, velocity: 0, animating: false, lastTs: tsMs };
+  }
   const atEdge = topPx === 0 || topPx === maxScrollPx(g);
   // Velocity only exists once there is a dt to measure; the FIRST event of
   // a gesture starts the glide from rest (its px already applied above).

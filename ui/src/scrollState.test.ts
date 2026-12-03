@@ -18,6 +18,7 @@ import {
   thumbGeometry,
   topFromThumbTop,
   visibleWindow,
+  type ScrollState,
   type ScrollViewport,
 } from "./scrollState";
 import { ROW_HEIGHT_PX, TABLE_HEADER_PX } from "./viewportAnchoring";
@@ -58,45 +59,81 @@ describe("setTopPx", () => {
 describe("wheel", () => {
   it("accumulates pixel deltas (deltaMode 0), deltaY>0 scrolls down", () => {
     let s = initialScrollState();
-    s = applyWheel(s, 120, 0, 0, GEOM_100);
-    s = applyWheel(s, 120, 0, 50, GEOM_100);
+    s = applyWheel(s, 120, 0, 0, GEOM_100, false);
+    s = applyWheel(s, 120, 0, 50, GEOM_100, false);
     expect(s.topPx).toBe(240);
     expect(s.animating).toBe(true);
   });
   it("clamps to the range: a wheel up at the top stays at 0", () => {
     const s = applyWheel(
-      applyWheel(initialScrollState(), -120, 0, 0, GEOM_100),
+      applyWheel(initialScrollState(), -120, 0, 0, GEOM_100, false),
       -120,
       0,
       50,
       GEOM_100,
+      false,
     );
     expect(s.topPx).toBe(0);
   });
   it("deltaMode 1 (lines) converts at LINE_DELTA_PX per line", () => {
-    const s = applyWheel(initialScrollState(), 3, 1, 0, GEOM_100);
+    const s = applyWheel(initialScrollState(), 3, 1, 0, GEOM_100, false);
     expect(s.topPx).toBe(3 * LINE_DELTA_PX);
   });
   it("the first event starts no momentum velocity (no dt yet)", () => {
-    const s = applyWheel(initialScrollState(), 120, 0, 100, GEOM_100);
+    const s = applyWheel(initialScrollState(), 120, 0, 100, GEOM_100, false);
     expect(s.velocity).toBe(0);
     expect(s.lastTs).toBe(100);
   });
   it("the second event measures velocity from the event gap", () => {
-    let s = applyWheel(initialScrollState(), 100, 0, 0, GEOM_100);
-    s = applyWheel(s, 100, 0, 50, GEOM_100);
+    let s = applyWheel(initialScrollState(), 100, 0, 0, GEOM_100, false);
+    s = applyWheel(s, 100, 0, 50, GEOM_100, false);
     // EMA: 65% of the newest gap estimate (100px/50ms), 35% of the rest.
     expect(s.velocity).toBeCloseTo(2 * 0.65, 10);
-    s = applyWheel(s, 100, 0, 100, GEOM_100);
+    s = applyWheel(s, 100, 0, 100, GEOM_100, false);
     expect(s.velocity).toBeCloseTo(1.3 * 0.35 + 2 * 0.65, 10);
   });
   it("clamps at the bottom edge while the events keep flowing", () => {
     let s = initialScrollState();
-    s = applyWheel(s, 20_000, 0, 0, GEOM_100);
-    s = applyWheel(s, 20_000, 0, 16, GEOM_100);
+    s = applyWheel(s, 20_000, 0, 0, GEOM_100, false);
+    s = applyWheel(s, 20_000, 0, 16, GEOM_100, false);
     expect(s.topPx).toBe(maxScrollPx(GEOM_100));
     // But the momentum tail beyond the edge is pre-dead: reaching the edge
     // stops the animation even while the wheel keeps arriving.
+    expect(s.animating).toBe(false);
+  });
+});
+
+describe("wheel verdict = physical wheel (log_viewer2-40e)", () => {
+  it("integrates discrete steps with no glide", () => {
+    let s = initialScrollState();
+    s = applyWheel(s, 120, 0, 0, GEOM_100, true);
+    s = applyWheel(s, 120, 0, 50, GEOM_100, true);
+    expect(s.topPx).toBe(240);
+    expect(s.velocity).toBe(0);
+    expect(s.animating).toBe(false);
+    expect(s.lastTs).toBe(50);
+  });
+  it("a wheel event kills an ongoing glide", () => {
+    const gliding: ScrollState = {
+      ...setTopPx(initialScrollState(), 100, GEOM_100),
+      velocity: 3,
+      animating: true,
+    };
+    const s = applyWheel(gliding, 120, 0, 100, GEOM_100, true);
+    expect(s.topPx).toBe(220);
+    expect(s.velocity).toBe(0);
+    expect(s.animating).toBe(false);
+  });
+  it("a physical wheel at the edge clamps and stays put", () => {
+    const s = applyWheel(
+      applyWheel(initialScrollState(), -120, 0, 0, GEOM_100, true),
+      -120,
+      0,
+      50,
+      GEOM_100,
+      true,
+    );
+    expect(s.topPx).toBe(0);
     expect(s.animating).toBe(false);
   });
 });
@@ -107,16 +144,18 @@ describe("momentum tick", () => {
     // integral is v*τ*(1−e^(−dt/τ)); the velocity itself shrinks by e^(−dt/τ).
     const scrolled = applyWheel(
       applyWheel(
-        applyWheel(initialScrollState(), 100, 0, 0, GEOM_100),
+        applyWheel(initialScrollState(), 100, 0, 0, GEOM_100, false),
         100,
         0,
         50,
         GEOM_100,
+        false,
       ),
       100,
       0,
       100,
       GEOM_100,
+      false,
     );
     const ticked = applyTick(scrolled, 100, GEOM_100);
     const factor = Math.exp(-100 / MOMENTUM_TAU_MS);
