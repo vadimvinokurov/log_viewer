@@ -1157,7 +1157,8 @@ export class UiConsole {
     });
   };
 
-  /** All-checkbox toggle over every tree path (toggleAll differential). */
+  /** Show all / Hide all toolbar toggle over every tree path (toggleAll
+   *  differential; the All-checkbox row is gone since 2026-12-03). */
   setAllCategories = (on: boolean): Promise<ConsoleSnapshot> => {
     const flat = this.flatCategories();
     if (flat.length === 0) {

@@ -1,10 +1,11 @@
-//! Categories tab of the side panel (FUNCTIONAL_SPEC §10, bead rhl.2):
-//! All tri-state checkbox on top — a foldable parent of the top level
-//! (2026-11-25) — tree of checkboxes, search
-//! input (matching branches fully expanded while active) and the
-//! expand/collapse-all fold button. Presentational: the decisions live in
-//! ui/src/categories.ts — the tri-state derives from the engine whitelist
-//! on every render, it is never stored.
+//! Categories tab of the side panel (FUNCTIONAL_SPEC §10, bead rhl.2;
+//! toolbar rev. 2026-12-03): the Show all / Hide all buttons replace the old
+//! All-checkbox row — the mass toggle lives on the toolbar under the search
+//! input (UI_DESIGN §2a) — plus the expand/collapse fold button and a tree
+//! of checkboxes with a search input (matching branches fully expanded while
+//! active). Presentational: the decisions live in ui/src/categories.ts — the
+//! tri-state derives from the engine whitelist on every render, it is never
+//! stored.
 
 import type { ReactElement, ReactNode } from "react";
 import { nodeCheck, visibleUnderSearch, type CheckState, type UiCategoryNode } from "./categories";
@@ -12,17 +13,16 @@ import { nodeCheck, visibleUnderSearch, type CheckState, type UiCategoryNode } f
 export interface CategoriesTabProps {
   /** The loaded file's tree (buildTree over the flat load result). */
   tree: UiCategoryNode;
-  /** The loaded file's flat {path} list (All checkbox derivation). */
-  flat: readonly { path: string }[];
   /** The snapshot's categories_enabled whitelist (raw order kept). */
   enabled: readonly string[];
   /** §10 tree search; "" = no search active. */
   search: string;
-  /** Expanded node paths (panel slice). */
+  /** Expanded node paths (panel slice); the synthetic root "" keeps the
+   *  top level rendered (collapse-all installs [""], spec §10). */
   expanded: readonly string[];
   /** Node checkbox flipped; `on` is the checkbox's new state. */
   onToggle(path: string, on: boolean): void;
-  /** All checkbox flipped. */
+  /** Show all / Hide all: mass toggle over every category. */
   onToggleAll(on: boolean): void;
   /** Search input changed. */
   onSearch(query: string): void;
@@ -46,21 +46,6 @@ function treePaths(node: UiCategoryNode): string[] {
   return paths;
 }
 
-/** "on" when every observed path is whitelisted, "off" when none is,
- *  "partial" otherwise — the All checkbox derives like any other node. */
-function allCheck(flat: readonly { path: string }[], enabled: readonly string[]): CheckState {
-  const whitelist = new Set(enabled);
-  let any = false;
-  let all = flat.length > 0;
-  for (const { path } of flat) {
-    if (whitelist.has(path)) {
-      any = true;
-    } else {
-      all = false;
-    }
-  }
-  return !any ? "off" : all ? "on" : "partial";
-}
 function checkbox(check: CheckState, onClick: () => void): ReactElement {
   const cls = check === "off" ? "cb" : check === "partial" ? "cb part" : "cb on";
   return (
@@ -106,7 +91,6 @@ function nameLabel(name: string, search: string): ReactNode {
 export function CategoriesTab(props: CategoriesTabProps): ReactElement {
   const {
     tree,
-    flat,
     enabled,
     search,
     expanded,
@@ -125,15 +109,15 @@ export function CategoriesTab(props: CategoriesTabProps): ReactElement {
   const isOpen = (path: string): boolean => (search === "" ? expandedSet.has(path) : true);
 
   const paths = treePaths(tree);
-  // The All root is a foldable parent of the top level (2026-11-25): the
-  // fold button counts it as open only together with its children.
+  // The synthetic root gates the top level (2026-12-03, the All row is gone):
+  // collapse-all installs [""], so the top-level rows stay visible while
+  // everything below them collapses.
   const hasTopLevel = tree.children.length > 0;
   const allOpen = hasTopLevel && isOpen("");
   const everythingExpanded =
     paths.length > 0 &&
     paths.every((p) => isOpen(p)) &&
     (hasTopLevel ? allOpen : true);
-  const allState = allCheck(flat, enabled);
 
   const renderNodes = (nodes: readonly UiCategoryNode[], depth: number): ReactElement[] =>
     nodes.flatMap((node) => {
@@ -176,6 +160,30 @@ export function CategoriesTab(props: CategoriesTabProps): ReactElement {
           value={search}
           onChange={(e) => onSearch(e.target.value)}
         />
+      </div>
+      {/* Show all / Hide all toolbar (2026-12-03 mock 9b9ca53, UI_DESIGN
+          §2a): the mass toggle the All checkbox used to carry, styled like
+          the Save FHP / Load FHP footer buttons (.bar-btn), with the fold
+          button beside them. */}
+      <div className="tree-toolbar">
+        <span
+          className="bar-btn"
+          role="button"
+          tabIndex={0}
+          aria-label="Show all categories"
+          onClick={() => onToggleAll(true)}
+        >
+          Show all
+        </span>
+        <span
+          className="bar-btn"
+          role="button"
+          tabIndex={0}
+          aria-label="Hide all categories"
+          onClick={() => onToggleAll(false)}
+        >
+          Hide all
+        </span>
         <span
           className="fold"
           role="button"
@@ -199,19 +207,6 @@ export function CategoriesTab(props: CategoriesTabProps): ReactElement {
         </span>
       </div>
       <div className="tree" role="tree" aria-label="Categories">
-        <div className="row" data-path="">
-          {/* All is a foldable parent of the top level (2026-11-25): same
-              twisty contract as any node, keyed by the synthetic root path. */}
-          <span
-            className="tw"
-            style={{ cursor: hasTopLevel ? "pointer" : "default" }}
-            onClick={hasTopLevel ? () => onToggleExpand("") : undefined}
-          >
-            {hasTopLevel ? (allOpen ? "▾" : "▸") : ""}
-          </span>
-          {checkbox(allState, () => onToggleAll(allState !== "on"))}
-          <span className="nm">All</span>
-        </div>
         {allOpen || search !== "" ? renderNodes(tree.children, 0) : null}
       </div>
     </>

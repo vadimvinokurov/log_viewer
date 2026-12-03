@@ -253,26 +253,28 @@ export function initialPanelState(): PanelState {
   return { open: true, tab: "categories", width: PANEL_DEFAULT_WIDTH, search: "", expanded: [] };
 }
 
-/** Expansion default at load: only the synthetic All root (2026-11-25: All is
- *  a foldable parent of the top level). Everything starts collapsed (owner
- *  request 2026-11-25) — the All row is visible, every category row collapsed.
- *  An empty file keeps the empty set. */
+/** Expansion default at load: only the synthetic root (2026-12-03: the All
+ *  checkbox row is gone; the root path keeps the top level rendered). The
+ *  tree starts collapsed (owner request 2026-11-25) — only the top-level
+ *  rows are visible, every deeper row closed. An empty file keeps the
+ *  empty set. */
 export function defaultExpanded(categories: readonly { path: string }[]): string[] {
   return categories.length === 0 ? [] : [""];
 }
 
 /** expand/collapse-all targets straight from the flat list (§10 action 5):
  *  expand installs every tree path including the implicit prefixes; collapse
- *  closes everything except the All root — it stays expanded so the top-level
- *  rows remain visible below the All row, each collapsed (2026-11-25 owner
- *  decision; a fully collapsed All would hide the whole top level). */
+ *  closes everything except the synthetic root — the root stays expanded so
+ *  the top-level rows remain visible (each collapsed) under the toolbar
+ *  (2026-11-25 owner decision; a fully closed root would hide the whole top
+ *  level). */
 export function expandedForToggleAll(
   categories: readonly { path: string }[],
   expand: boolean,
 ): string[] {
   if (expand) {
     const paths = new Set<string>();
-    // the All root opens together with the top level (2026-11-25)
+    // the root opens together with the top level (2026-11-25)
     if (categories.length > 0) {
       paths.add("");
     }

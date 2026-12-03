@@ -160,6 +160,22 @@ body {
   padding: 5px 8px;
 }
 
+/* §10 toolbar under the tree search (rev. 2026-12-03, UI_DESIGN §2a):
+   Show all / Hide all + the fold button, where the old All checkbox row
+   used to be. Same anatomy as the .side-foot footer it styles mirrors. */
+.tree-toolbar {
+  flex: none;
+  margin: 6px 8px 0;
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.tree-toolbar .bar-btn {
+  flex: 1;
+  text-align: center;
+}
+
 .bar-btn:hover:not(:disabled) {
   background: var(--chrome-2);
 }

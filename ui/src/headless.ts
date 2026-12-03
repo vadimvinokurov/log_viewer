@@ -72,7 +72,7 @@ export function installHeadlessConsole(): () => void {
      *  call; dialogs come through the IPC stub in harness runs. */
     saveFhp: () => console_.saveFhp(),
     loadFhp: () => console_.loadFhp(),
-    /** All-checkbox toggle over every category. */
+    /** Show all / Hide all toolbar toggle over every category. */
     setAllCategories: (on: boolean) => console_.setAllCategories(on),
     /** §10.1 panel: Ctrl+B toggle, tab switch (categories|filters|
      *  highlights|pinned), splitter width, tree search, expand/collapse-all,

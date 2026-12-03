@@ -27,7 +27,7 @@ function allEnabled(): string[] {
 }
 
 const EVERYTHING = [
-  "", // the synthetic All root is a foldable parent (2026-11-25)
+  "", // the synthetic root keeps the top level rendered (state contract)
   "app", "app/main", "app/main/api", "app/main/db",
   "db", "db/pool",
   "uncategorized",
@@ -37,7 +37,6 @@ const EVERYTHING = [
 function baseProps(overrides: Partial<CategoriesTabProps> = {}): CategoriesTabProps {
   return {
     tree: buildTree(FLAT),
-    flat: FLAT,
     enabled: allEnabled(),
     search: "",
     expanded: EVERYTHING,
@@ -50,18 +49,58 @@ function baseProps(overrides: Partial<CategoriesTabProps> = {}): CategoriesTabPr
   };
 }
 
-describe("CategoriesTab (rhl.2, §10, UI_DESIGN categories frame)", () => {
-  it("renders the All row on top and the tree in build order, no counts (2026-11-25 owner decision)", () => {
+describe("CategoriesTab (rhl.2, §10; Show all / Hide all toolbar — rev. 2026-12-03)", () => {
+  it("renders no All row: the tree rows come first in build order, no counts", () => {
     const { container } = render(createElement(CategoriesTab, baseProps()));
     const rows = Array.from(container.querySelectorAll<HTMLElement>(".tree .row"));
     expect(rows.map((el) => el.getAttribute("data-path"))).toEqual([
-      "", // All
       "app", "app/main", "app/main/api", "app/main/db",
       "db", "db/pool",
       "uncategorized",
       "unstable", "unstable/pool",
     ]);
     expect(container.querySelectorAll(".tree .row .ct")).toHaveLength(0);
+    expect(container.querySelector('.tree .row[data-path=""]')).toBeNull();
+  });
+
+  it("the toolbar sits between the search field and the tree: Show all, Hide all, fold", () => {
+    const { container } = render(createElement(CategoriesTab, baseProps()));
+    const toolbar = container.querySelector<HTMLElement>(".tree-toolbar");
+    expect(toolbar).not.toBeNull();
+    // DOM order inside the sidebar column: search → toolbar → tree
+    const search = container.querySelector<HTMLElement>(".tree-search");
+    const tree = container.querySelector<HTMLElement>(".tree");
+    expect(search?.nextElementSibling).toBe(toolbar);
+    expect(toolbar?.nextElementSibling).toBe(tree);
+    // the fold moved out of the search row into the toolbar
+    expect(search?.querySelector(".fold")).toBeNull();
+    const buttons = Array.from(toolbar?.querySelectorAll<HTMLElement>(".bar-btn") ?? []);
+    expect(buttons.map((el) => el.textContent)).toEqual(["Show all", "Hide all"]);
+    expect(toolbar?.querySelector(".fold")).not.toBeNull();
+  });
+
+  it("Show all / Hide all fire onToggleAll(true/false) — same handler the All checkbox used", () => {
+    const props = baseProps();
+    const { container } = render(createElement(CategoriesTab, props));
+    const toolbar = container.querySelector(".tree-toolbar") ?? container;
+    const [show, hide] = Array.from(toolbar.querySelectorAll<HTMLElement>(".bar-btn"));
+    fireEvent.click(show);
+    expect(props.onToggleAll).toHaveBeenCalledTimes(1);
+    expect(props.onToggleAll).toHaveBeenLastCalledWith(true);
+    fireEvent.click(hide);
+    expect(props.onToggleAll).toHaveBeenLastCalledWith(false);
+    // the buttons react to their label, not to any checkbox state: Show all
+    // is clickable again right after Hide all
+    fireEvent.click(show);
+    expect(props.onToggleAll).toHaveBeenLastCalledWith(true);
+  });
+
+  it("an empty tree (no categories) still renders the toolbar and no rows", () => {
+    const { container } = render(
+      createElement(CategoriesTab, baseProps({ tree: buildTree([]), expanded: [] })),
+    );
+    expect(container.querySelector(".tree-toolbar")).not.toBeNull();
+    expect(container.querySelectorAll(".tree .row")).toHaveLength(0);
   });
 
   it("full whitelist: every checkbox is on, no row is dimmed", () => {
@@ -127,52 +166,6 @@ describe("CategoriesTab (rhl.2, §10, UI_DESIGN categories frame)", () => {
     expect(offProps.onToggle).toHaveBeenCalledWith("uncategorized", true);
   });
 
-  it("the All checkbox is tri-state and toggles everything", () => {
-    const on = baseProps();
-    const { container: a } = render(createElement(CategoriesTab, on));
-    expect(
-      a.querySelector('[data-path=""] .cb')?.classList.contains("on"),
-    ).toBe(true);
-    fireEvent.click(a.querySelector('[data-path=""] .cb') ?? a);
-    expect(on.onToggleAll).toHaveBeenCalledWith(false);
-
-    const partial = baseProps({
-      enabled: ["app", "app/main", "app/main/db"],
-    });
-    const { container: b } = render(createElement(CategoriesTab, partial));
-    expect(
-      b.querySelector('[data-path=""] .cb')?.classList.contains("part"),
-    ).toBe(true);
-    fireEvent.click(b.querySelector('[data-path=""] .cb') ?? b);
-    expect(partial.onToggleAll).toHaveBeenCalledWith(true);
-  });
-
-  it("All is a foldable parent: its twisty toggles the top level (2026-11-25)", () => {
-    const expandedProps = baseProps();
-    const { container } = render(createElement(CategoriesTab, expandedProps));
-    const tw = container.querySelector<HTMLElement>('[data-path=""] .tw');
-    expect(tw?.textContent).toBe("▾");
-    expect(tw?.style.cursor).toBe("pointer");
-    fireEvent.click(tw ?? container);
-    expect(expandedProps.onToggleExpand).toHaveBeenCalledWith("");
-
-    const collapsedProps = baseProps({
-      expanded: EVERYTHING.filter((p) => p !== ""),
-    });
-    const { container: collapsed } = render(createElement(CategoriesTab, collapsedProps));
-    const onlyAll = Array.from(collapsed.querySelectorAll<HTMLElement>(".tree .row"));
-    expect(onlyAll.map((el) => el.getAttribute("data-path"))).toEqual([""]);
-    expect(collapsed.querySelector('[data-path=""] .tw')?.textContent).toBe("▸");
-
-    // a file with no categories: the All row is a childless node (no twisty mark)
-    const emptyProps = baseProps({ tree: buildTree([]), flat: [], expanded: [] });
-    const { container: empty } = render(createElement(CategoriesTab, emptyProps));
-    const leaf = empty.querySelector<HTMLElement>('[data-path=""] .tw');
-    expect(leaf?.textContent).toBe("");
-    fireEvent.click(leaf ?? empty);
-    expect(emptyProps.onToggleExpand).not.toHaveBeenCalled();
-  });
-
   it("the twisty toggles one node's expansion; leaves render no twisty mark", () => {
     const props = baseProps({ expanded: ["", "app"] });
     const { container } = render(createElement(CategoriesTab, props));
@@ -193,10 +186,8 @@ describe("CategoriesTab (rhl.2, §10, UI_DESIGN categories frame)", () => {
     expect(props.onToggleExpand).toHaveBeenCalledTimes(1);
   });
 
-  it("a collapsed parent hides its children; the collapsed All hides the top level", () => {
-    // the load default: All expanded, top-level roots expanded, inner collapsed
-    // All expanded, "app" opened two levels deep; the other roots stay
-    // collapsed (their own children hidden under their twisties)
+  it("a collapsed parent hides its children; the root-open state keeps the top level visible", () => {
+    // the load default: root expanded, top-level roots expanded, inner collapsed
     const { container } = render(
       createElement(CategoriesTab, baseProps({ expanded: ["", "app", "app/main"] })),
     );
@@ -207,14 +198,22 @@ describe("CategoriesTab (rhl.2, §10, UI_DESIGN categories frame)", () => {
     expect(paths).toContain("app/main/api");
     expect(paths).not.toContain("unstable/pool");
 
-    // All collapsed: only the All row remains (one click closes the roots)
-    const { container: allCollapsed } = render(
+    // collapse-all leaves expanded [""] — the top level stays visible
+    // (collapsed), deeper rows are hidden
+    const { container: collapsed } = render(
+      createElement(CategoriesTab, baseProps({ expanded: [""] })),
+    );
+    const topOnly = Array.from(
+      collapsed.querySelectorAll<HTMLElement>(".tree .row"),
+    ).map((el) => el.getAttribute("data-path"));
+    expect(topOnly).toEqual(["app", "db", "uncategorized", "unstable"]);
+
+    // the synthetic root closed (reachable only through headless state):
+    // nothing renders
+    const { container: rootClosed } = render(
       createElement(CategoriesTab, baseProps({ expanded: [] })),
     );
-    const onlyAll = Array.from(
-      allCollapsed.querySelectorAll<HTMLElement>(".tree .row"),
-    ).map((el) => el.getAttribute("data-path"));
-    expect(onlyAll).toEqual([""]);
+    expect(rootClosed.querySelectorAll(".tree .row")).toHaveLength(0);
   });
 
   it("search filters visible nodes and expands every branch while active", () => {
@@ -225,7 +224,7 @@ describe("CategoriesTab (rhl.2, §10, UI_DESIGN categories frame)", () => {
     const paths = rows.map((el) => el.getAttribute("data-path"));
     // matching branches stay linked to the root; fully expanded while the
     // search is on (§10)
-    expect(paths).toEqual(["", "db", "db/pool", "unstable", "unstable/pool"]);
+    expect(paths).toEqual(["db", "db/pool", "unstable", "unstable/pool"]);
     expect(container.querySelector<HTMLInputElement>("input")?.value).toBe("pool");
   });
 

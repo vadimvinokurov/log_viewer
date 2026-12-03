@@ -274,7 +274,6 @@ export default function App() {
               categories: (
                 <CategoriesTab
                   tree={buildTree(state.file.load.categories)}
-                  flat={state.file.load.categories}
                   enabled={state.visibility?.categoriesEnabled ?? []}
                   search={state.panel.search}
                   expanded={state.panel.expanded}
