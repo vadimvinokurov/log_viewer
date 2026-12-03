@@ -238,6 +238,8 @@ describe("CategoriesTab (rhl.2, §10; Show all / Hide all toolbar — rev. 2026-
     expect(fold?.getAttribute("aria-label")).toBe("Expand all");
     // native chevron glyph (2026-11-25 mock decision), not a text triangle
     expect(fold?.querySelector("svg")).not.toBeNull();
+    // collapsed state: the chevron points up (owner, 2026-12-03)
+    expect(fold?.querySelector("svg")?.style.transform).toBe("rotate(180deg)");
     fireEvent.click(fold ?? container);
     expect(props.onExpandAll).toHaveBeenCalledWith(true);
 
@@ -250,6 +252,8 @@ describe("CategoriesTab (rhl.2, §10; Show all / Hide all toolbar — rev. 2026-
     const { container: c2 } = render(createElement(CategoriesTab, folded));
     const fold2 = c2.querySelector<HTMLElement>(".fold");
     expect(fold2?.getAttribute("aria-label")).toBe("Collapse all");
+    // expanded state: chevron points down, no flip
+    expect(fold2?.querySelector("svg")?.style.transform).toBe("");
     fireEvent.click(fold2 ?? c2);
     expect(folded.onExpandAll).toHaveBeenCalledWith(false);
   });
