@@ -176,9 +176,11 @@ function frameState(
 function mountTable(overrides?: TablePropsPatch): {
   ref: React.RefObject<LogTableHandle | null>;
   container: HTMLElement;
+  rowClick: ReturnType<typeof vi.fn>;
   rerender: (patch: TablePropsPatch) => void;
 } {
   const ref = createRef<LogTableHandle>();
+  const rowClick = vi.fn();
   const props = {
     rowCount: overrides?.rowCount ?? CHUNK_ROWS,
     fileEpoch: 1,
@@ -198,7 +200,7 @@ function mountTable(overrides?: TablePropsPatch): {
       onColumnSet: vi.fn(),
       onColumnCommit: vi.fn(),
       onColumnReset: vi.fn(),
-      onRowClick: vi.fn(),
+      onRowClick: rowClick,
       ref,
     });
   const rendered = render(tableElement(props));
@@ -241,6 +243,7 @@ function mountTable(overrides?: TablePropsPatch): {
   return {
     ref,
     container: rendered.container,
+    rowClick,
     rerender: (patch: TablePropsPatch): void => {
       Object.assign(props, patch);
       rendered.rerender(tableElement(props));
@@ -905,6 +908,54 @@ describe("JS-owned scroll behaviors (log_viewer2-xe0)", () => {
     // event stayed on the native horizontal path, outside wheelAction.
     expect(handle.viewport()?.scrollTop).toBe(0);
     expect(rafSpy).not.toHaveBeenCalled();
+    rafSpy.mockRestore();
+  });
+  it("a mousedown inside the scroller freezes the glide and the click selects the pointed row", async () => {
+    // log_viewer2-2lj: the click-ancestor mechanism — during a glide the rows
+    // slide between mousedown and mouseup, so the click's common ancestor is
+    // the container and the row onClick never fires. The press must freeze
+    // the glide; the click then resolves on the frozen element.
+    const { container, ref, rowClick } = await mountLoaded();
+    const handle = ref.current;
+    if (!handle) {
+      throw new Error("harness: no LogTable handle");
+    }
+    const scroll = container.querySelector(".table-scroll");
+    if (!(scroll instanceof HTMLElement)) {
+      throw new Error("harness: .table-scroll not found");
+    }
+    const steps: ((ts: number) => void)[] = [];
+    const rafSpy = vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      steps.push(cb as (ts: number) => void);
+      return steps.length;
+    });
+    await act(async () => {
+      scroll.dispatchEvent(new WheelEvent("wheel", { deltaY: 12.34, deltaMode: 0 }));
+      await new Promise((r) => setTimeout(r, 30)); // a real dt gap → real velocity
+      scroll.dispatchEvent(new WheelEvent("wheel", { deltaY: 12.4, deltaMode: 0 }));
+    });
+    const gliding = handle.viewport()?.scrollTop ?? 0;
+    expect(gliding).toBeCloseTo(24.74, 1);
+    // Point at row 3 and press: the glide must die on the mousedown, at the
+    // frozen position the user was looking at — the pending momentum frame
+    // is cancelled (in numbers: cancelAnimationFrame hit the live handle).
+    const cancelSpy = vi.spyOn(window, "cancelAnimationFrame");
+    const row = container.querySelectorAll(".row")[3];
+    if (!(row instanceof HTMLElement)) {
+      throw new Error("harness: rows not painted");
+    }
+    await act(async () => {
+      row.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    });
+    const frozen = handle.viewport()?.scrollTop ?? 0;
+    expect(frozen).toBeCloseTo(gliding, 6);
+    expect(cancelSpy).toHaveBeenCalledWith(steps.length);
+    // And the click resolves on the frozen row: the selection lands on the
+    // row the user pointed at (plain click kind per §4).
+    await act(async () => {
+      row.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    expect(rowClick).toHaveBeenCalledWith(3, "click");
     rafSpy.mockRestore();
   });
 

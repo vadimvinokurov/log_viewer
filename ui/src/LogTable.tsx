@@ -1008,7 +1008,15 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
         // Scrolling away or clicking outside the rows closes the menu (the
         // vertical wheel path closes it in the wheel listener).
         onScroll={() => setMenuPos(null)}
-        onMouseDown={() => setMenuPos(null)}
+        // log_viewer2-2lj: a press freezes the glide. A click needs mousedown
+        // and mouseup on the SAME element; during the glide rows slide a row
+        // height per few frames, the common ancestor becomes the container
+        // and the row onClick never fires. Freezing at the press lets the
+        // click select the row the user is looking at.
+        onMouseDown={() => {
+          setMenuPos(null);
+          stopMomentum();
+        }}
       >
       <div
         className="table-inner"
