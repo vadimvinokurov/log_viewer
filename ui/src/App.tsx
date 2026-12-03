@@ -19,6 +19,7 @@ import { TimeTab } from "./TimeTab.tsx";
 import { SearchPanel } from "./SearchPanel.tsx";
 import { UpdateBanner } from "./UpdateBanner.tsx";
 import { CmdLine } from "./CmdLine.tsx";
+import { HelpPop } from "./HelpPop.tsx";
 import { EmptyState } from "./EmptyState";
 import DevShowcase from "./devShowcase";
 
@@ -340,6 +341,8 @@ export default function App() {
           onClear={() => console_.clearCommand()}
           onRecall={(dir) => console_.recallCommandHistory(dir)}
         />
+        {/* §13.3 (c5h): the hover-only "?" reference beside the cmdline. */}
+        <HelpPop />
         {busy && <span className="status">{status}</span>}
         {state.error && <span className="error">{state.error}</span>}
         {/* §11: the six-level toggle bar on the right side of the bottom bar;

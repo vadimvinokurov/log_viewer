@@ -66,8 +66,10 @@ const noArgsError = (name: string): string => `Error: ${name} takes no arguments
  *  clears (they accept no arguments — §13.1 "no other functions"). */
 type PatternSpec = { area: CommandArea; mode: FilterMode | "timerange" };
 
-const PATTERN_COMMANDS: ReadonlyMap<string, PatternSpec> = new Map([
-  ["f", { area: "filters", mode: "plain" }],
+/** §13.3: the registries are exported for the help pop-up (help.ts renders
+ *  them; the parity test pins the coverage). */
+
+export const PATTERN_COMMANDS: ReadonlyMap<string, PatternSpec> = new Map([  ["f", { area: "filters", mode: "plain" }],
   ["fr", { area: "filters", mode: "regex" }],
   ["fs", { area: "filters", mode: "simple" }],
   ["h", { area: "highlights", mode: "plain" }],
@@ -81,13 +83,13 @@ const PATTERN_COMMANDS: ReadonlyMap<string, PatternSpec> = new Map([
   ["t", { area: "time", mode: "timerange" }],
 ]);
 
-const NUMBER_COMMANDS: ReadonlyMap<string, CommandArea> = new Map([
+export const NUMBER_COMMANDS: ReadonlyMap<string, CommandArea> = new Map([
   ["fn", "filters"],
   ["hn", "highlights"],
   ["pn", "pins"],
 ]);
 
-const CLEAR_COMMANDS: ReadonlyMap<string, CommandArea> = new Map([
+export const CLEAR_COMMANDS: ReadonlyMap<string, CommandArea> = new Map([
   ["rmf", "filters"],
   ["rmh", "highlights"],
   ["rmp", "pins"],
@@ -96,7 +98,7 @@ const CLEAR_COMMANDS: ReadonlyMap<string, CommandArea> = new Map([
 
 /** The one system command (owner decision, design doc 2026-11-25): the
  *  manual update check. Takes no arguments, like the wholesale clears. */
-const SYSTEM_COMMANDS: ReadonlyMap<string, "check-updates"> = new Map([
+export const SYSTEM_COMMANDS: ReadonlyMap<string, "check-updates"> = new Map([
   ["check-updates", "check-updates"],
 ]);
 

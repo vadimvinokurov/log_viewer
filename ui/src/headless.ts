@@ -6,6 +6,7 @@
 //! returns state snapshots; actions go through the same reducer the UI uses.
 
 import { console_ } from "./uiConsole";
+import { helpContent, type HelpSections } from "./help";
 
 /** Installs `window.__headless`; returns an uninstaller. */
 export function installHeadlessConsole(): () => void {
@@ -89,6 +90,9 @@ export function installHeadlessConsole(): () => void {
     setCategorySearch: (query: string) => console_.setCategorySearch(query),
     expandAllCategories: (expand: boolean) => console_.expandAllCategories(expand),
     toggleExpansion: (path: string) => console_.toggleExpansion(path),
+    /** §13.3 help: the static reference content the "?" hover pop-up
+     *  renders — the same helpContent() the button shows; no state. */
+    help: (): HelpSections => helpContent(),
     /** §8 search (bead 2wu.1): open/close (Ctrl+F / Esc), tumblers
      *  ("regex" | "simple"; anything else = both off = plain), the debounced
      *  query, and cyclic match stepping (dir -1 | 1). The mirror coerces

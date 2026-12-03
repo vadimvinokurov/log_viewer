@@ -6,6 +6,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { installHeadlessConsole } from "./headless";
 import { resolveCommand } from "./cmdline";
+import type { HelpSections } from "./help";
 import type { RawIpc } from "./ipcClient";
 import type { TableHandle } from "./uiConsole";
 import type { RowDto, VisibilitySnapshotDto } from "./bindings";
@@ -541,6 +542,18 @@ describe("viewport text RPC (§4, qt7.3)", () => {
       expect(wheels.at(-1)).toEqual({ deltaY: -60, ts: 7 });
       headless?.wheel("junk"); // untyped garbage: coerces to 0, never null
       expect(wheels.at(-1)).toEqual({ deltaY: 0, ts: 0 });
+    } finally {
+      reset();
+    }
+  });
+  it("serves the §13.3 help content headlessly (c5h)", async () => {
+    const reset = installHeadlessConsole();
+    try {
+      const headless = (window as unknown as Record<string, unknown>)
+        .__headless as Record<string, unknown> | undefined;
+      const sections = (headless?.help as () => HelpSections)();
+      expect(sections.length).toBeGreaterThan(3);
+      expect(sections.map((s) => s.cap)).toContain("Filters");
     } finally {
       reset();
     }
