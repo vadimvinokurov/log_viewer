@@ -49,7 +49,7 @@ describe("setTopPx", () => {
     expect(setTopPx(s, 123.5, GEOM_100).topPx).toBe(123.5);
   });
   it("stops an ongoing momentum", () => {
-    const dragging = setTopPx(applyWheel(initialScrollState(), 10, 0, 32, GEOM_100), 0, GEOM_100);
+    const dragging = setTopPx(applyWheel(initialScrollState(), 10, 0, 32, GEOM_100, false), 0, GEOM_100);
     expect(dragging.animating).toBe(false);
     // tick with big dt must not move a stopped state regardless of velocity
     expect(applyTick(dragging, 1000, GEOM_100).topPx).toBe(0);
