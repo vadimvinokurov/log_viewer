@@ -23,6 +23,7 @@ import { console_ } from "./uiConsole";
 import type { CopyMode, TransitionCapture } from "./uiConsole";
 import type { TransitionFrameState } from "./state";
 import { overlaySegments, type HighlightSpan } from "./highlights";
+import { WheelClassifier } from "./wheelClassifier";
 import {
   ROW_HEIGHT_PX,
   anchorScrollTop,
@@ -183,6 +184,11 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
   // while scrubbing, 150 rows ≈ 2.7KB px on each side) carries over as the
   // painted window's overscan.
   const scrollRefState = useRef<ScrollState>(initialScrollState());
+  // The wheel-vs-continuous classifier (log_viewer2-40e, the VS Code port):
+  // the same ring buffer over the gesture's raw deltas routes the verdict
+  // into applyWheel — a physical mouse wheel scrolls discretely, a trackpad
+  // glide keeps the momentum tail.
+  const classifierRef = useRef(new WheelClassifier());
   const [topPx, setTopRender] = useState(0);
   // The viewport height mirrors the width below (the §4 geometry input).
   const [vh, setVh] = useState(0);
@@ -243,15 +249,21 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
     applyScroll(setTopPx(scrollRefState.current, px, geomRef.current));
   };
   /** The wheel transition (ONE handler behind both paths, rule 6 text RPC:
-   *  the native wheel listener and the headless wheel action go here). */
-  const wheelAction = (deltaY: number, deltaMode: number, tsMs: number) => {
+   *  the native wheel listener and the headless wheel action go here). The
+   *  raw deltas classify first (accept must precede the verdict — this very
+   *  event counts), then the verdict routes the gesture: a physical wheel
+   *  integrates discretely with the momentum dead, a continuous stream
+   *  glides as before. */
+  const wheelAction = (deltaY: number, deltaMode: number, tsMs: number, deltaX = 0) => {
     stopMomentum(); // a new event re-seeds the glide from the freshest estimate
+    classifierRef.current.accept(deltaX, deltaY);
     const next = applyWheel(
       scrollRefState.current,
       deltaY,
       deltaMode,
       tsMs,
       geomRef.current,
+      classifierRef.current.isPhysicalMouseWheel(),
     );
     applyScroll(next);
     if (next.animating) {
@@ -910,7 +922,7 @@ export const LogTable = forwardRef<LogTableHandle, Props>(function LogTable(
       // Scrolling away closes the menu (the §4 onScroll rule still holds —
       // horizontal native scrolls close it via the onScroll prop below).
       setMenuPos(null);
-      wheelAction(e.deltaY, e.deltaMode, e.timeStamp);
+      wheelAction(e.deltaY, e.deltaMode, e.timeStamp, e.deltaX);
     };
     el.addEventListener("wheel", onWheelNative, { passive: false });
     return () => el.removeEventListener("wheel", onWheelNative);

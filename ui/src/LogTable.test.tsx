@@ -823,6 +823,91 @@ describe("JS-owned scroll behaviors (log_viewer2-xe0)", () => {
     expect(handle.viewport()?.scrollTop).toBe(0);
   });
 
+  // log_viewer2-40e: the classifier routes the verdict — a physical wheel
+  // (integer deltas) scrolls discretely, a trackpad-shaped stream (fractional
+  // deltas) glides. The rAF stub claims the momentum callbacks so the
+  // assertions are deterministic numbers, not wall-clock luck.
+  it("integer-delta native wheel: discrete steps, the glide loop never starts", async () => {
+    const { container, ref } = await mountLoaded();
+    const handle = ref.current;
+    if (!handle) {
+      throw new Error("harness: no LogTable handle");
+    }
+    const scroll = container.querySelector(".table-scroll");
+    if (!(scroll instanceof HTMLElement)) {
+      throw new Error("harness: .table-scroll not found");
+    }
+    const rafSpy = vi.spyOn(window, "requestAnimationFrame").mockImplementation(() => 1);
+    await act(async () => {
+      scroll.dispatchEvent(new WheelEvent("wheel", { deltaY: 120, deltaMode: 0 }));
+      scroll.dispatchEvent(new WheelEvent("wheel", { deltaY: 120, deltaMode: 0 }));
+    });
+    expect(handle.viewport()?.scrollTop).toBe(240);
+    expect(rafSpy).not.toHaveBeenCalled();
+    rafSpy.mockRestore();
+  });
+  it("fractional-delta native wheel: the glide loop starts and moves beyond the deltas", async () => {
+    const { container, ref } = await mountLoaded();
+    const handle = ref.current;
+    if (!handle) {
+      throw new Error("harness: no LogTable handle");
+    }
+    const scroll = container.querySelector(".table-scroll");
+    if (!(scroll instanceof HTMLElement)) {
+      throw new Error("harness: .table-scroll not found");
+    }
+    const steps: ((ts: number) => void)[] = [];
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      steps.push(cb as (ts: number) => void);
+      return steps.length;
+    });
+    await act(async () => {
+      scroll.dispatchEvent(new WheelEvent("wheel", { deltaY: 12.34, deltaMode: 0 }));
+      await new Promise((r) => setTimeout(r, 30)); // a real dt gap → real velocity
+      scroll.dispatchEvent(new WheelEvent("wheel", { deltaY: 12.4, deltaMode: 0 }));
+      await new Promise((r) => setTimeout(r, 30)); // dt=0 resets hadDt → velocity 0
+      scroll.dispatchEvent(new WheelEvent("wheel", { deltaY: 13.1, deltaMode: 0 }));
+    });
+    const settled = handle.viewport()?.scrollTop ?? 0;
+    // 12.34 + 12.4 + 13.1. The deltas VARY: two identical fractional deltas
+    // hit the classifier's same-modulo rule (x % x === 0) and read as a wheel
+    // — a real trackpad stream never sends constant deltas.
+    expect(settled).toBeCloseTo(37.84, 6);
+    // Drive the momentum ticks ourselves with a big dt: the glide integral
+    // (v*τ*(1−e^(−dt/τ))) always advances strictly beyond the deltas. Only
+    // the LAST captured callback is live — the earlier one was cancelled by
+    // stopMomentum() on the second event — and the loop's FIRST frame is
+    // measure-only (the frameRef 0 sentinel): seed the frame clock, then a
+    // tick 100 s later carries the whole glide step.
+    await act(async () => {
+      const live = steps[steps.length - 1];
+      const t0 = settled * 1e6;
+      live(t0);
+      live(t0 + 100_000);
+    });
+    expect(handle.viewport()?.scrollTop ?? 0).toBeGreaterThan(settled);
+  });
+  it("horizontal-dominant event keeps the native horizontal path (never classified)", async () => {
+    const { container, ref } = await mountLoaded();
+    const handle = ref.current;
+    if (!handle) {
+      throw new Error("harness: no LogTable handle");
+    }
+    const scroll = container.querySelector(".table-scroll");
+    if (!(scroll instanceof HTMLElement)) {
+      throw new Error("harness: .table-scroll not found");
+    }
+    const rafSpy = vi.spyOn(window, "requestAnimationFrame").mockImplementation(() => 1);
+    await act(async () => {
+      scroll.dispatchEvent(new WheelEvent("wheel", { deltaX: 120, deltaY: 10 }));
+    });
+    // The vertical state never moved, the vertical glide never started: the
+    // event stayed on the native horizontal path, outside wheelAction.
+    expect(handle.viewport()?.scrollTop).toBe(0);
+    expect(rafSpy).not.toHaveBeenCalled();
+    rafSpy.mockRestore();
+  });
+
   it("a 2M-row file scrolls its whole range past the WebKit 2^25 px cap", async () => {
     const { container, ref } = await mountLoaded(2_000_000);
     const handle = ref.current;
