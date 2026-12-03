@@ -24,7 +24,7 @@ The left panel has five tabs:
 | **Categories** | Category tree with per-category and "All" checkboxes |
 | **Filters** | Text filters — rows matching at least one enabled filter stay visible (OR) |
 | **Highlights** | Highlight rules — matched fragments are colored in the table |
-| **Pinned** | Pinned rows — always visible, bypassing filters, levels and categories |
+| **Pinned** | Pinned rows — always visible, bypassing filters, levels, categories and time ranges |
 | **Time** | Time ranges — rows are shown when inside at least one enabled range (OR) |
 
 Every list row has a checkbox (on/off) and a `✕` button (delete one item).
