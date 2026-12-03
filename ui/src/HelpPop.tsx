@@ -8,11 +8,23 @@ import { helpContent } from "./help";
 
 export function HelpPop(): ReactElement {
   const sections = helpContent();
-  // mock 2026-12-03: the command areas sit in two balanced columns; the
-  // Simple query block and the hotkeys run full-width below the divider.
+  // owner 2026-12-03 ("без прокрутки, расширь"): the command areas sit in
+  // four narrow columns — the card grows wide instead of tall, so no
+  // scrolling. Simple query and hotkeys run full-width below the divider.
   const commandSections = sections.filter((s) => s.cap !== "Simple query" && s.cap !== "Hotkeys");
-  const left = commandSections.filter((s) => s.cap === "Filters" || s.cap === "Pinned");
-  const right = commandSections.filter((s) => s.cap !== "Filters" && s.cap !== "Pinned");
+  const byCap = (cap: string): (typeof commandSections)[number] => {
+    const found = commandSections.find((s) => s.cap === cap);
+    if (!found) {
+      throw new Error(`help: missing section ${cap}`);
+    }
+    return found;
+  };
+  const cols = [
+    [byCap("Filters")],
+    [byCap("Highlights")],
+    [byCap("Pinned")],
+    [byCap("Time ranges"), byCap("System")],
+  ];
   const simple = sections.find((s) => s.cap === "Simple query");
   const hotkeys = sections.find((s) => s.cap === "Hotkeys");
 
@@ -40,14 +52,25 @@ export function HelpPop(): ReactElement {
         ?
       </span>
       <div className="help-pop" role="region" aria-label="Command help">
-        <div className="help-grid">
-          <div>{left.map(renderSection)}</div>
-          <div>{right.map(renderSection)}</div>
+        <div className="help-grid help-cols">
+          {cols.map((col, i) => (
+            <div key={i}>{col.map(renderSection)}</div>
+          ))}
         </div>
         {simple && <div className="help-foot">{renderSection(simple)}</div>}
         {hotkeys && (
-          <div className="help-foot" style={{ marginTop: 0 }}>
-            {renderSection(hotkeys)}
+          <div className="help-foot">
+            <Fragment key={hotkeys.cap}>
+              <div className="help-cap">{hotkeys.cap}</div>
+              <div className="help-grid">
+                {hotkeys.rows.map((r, i) => (
+                  <div className="help-row" key={`${r.code}#${i}`}>
+                    <code className={r.code.length > 22 ? "wide" : undefined}>{r.code}</code>
+                    <span>{r.desc}</span>
+                  </div>
+                ))}
+              </div>
+            </Fragment>
           </div>
         )}
       </div>

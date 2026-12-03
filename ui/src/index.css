@@ -247,13 +247,14 @@ body {
   filter: brightness(0.96);
 }
 
+/* Owner 2026-12-03 ("без прокрутки, расширь"): the card grows wide instead
+   of tall — four command columns + full-width footers stay within ~460px,
+   so no inner scrolling. */
 .help-pop {
   position: absolute;
   right: 0;
   bottom: calc(100% - 6px);
-  width: min(700px, 92vw);
-  max-height: min(560px, 82vh);
-  overflow-y: auto;
+  width: min(880px, 94vw);
   padding: 14px 16px;
   border: 1px solid var(--border-strong);
   border-radius: 12px;
@@ -294,6 +295,24 @@ body {
   display: grid;
   grid-template-columns: 1fr 1fr;
   column-gap: 28px;
+}
+
+/* the wide command band: four narrow columns (owner 2026-12-03) */
+.help-cols {
+  grid-template-columns: 1fr 1fr 1fr 1fr;
+  column-gap: 24px;
+}
+
+/* command chips are narrower in the four-column band */
+.help-cols .help-row code {
+  width: 104px;
+}
+
+.help-cols .help-row {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+  padding: 3px 0;
 }
 
 .help-foot {

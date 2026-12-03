@@ -34,16 +34,21 @@ describe("HelpPop (§13.3, c5h)", () => {
     }
   });
 
-  it("lays out the command areas as two columns, Simple query and Hotkeys full-width", () => {
+  it("lays the command areas out wide (four columns, no vertical scroll), Simple query and Hotkeys full-width", () => {
     const { container } = render(createElement(HelpPop));
-    const grid = container.querySelector(".help-grid");
+    const grid = container.querySelector(".help-cols");
     expect(grid).not.toBeNull();
     const cols = grid?.querySelectorAll(":scope > div") ?? [];
-    expect(cols.length).toBe(2);
-    const col1 = cols[0]?.querySelector(".help-cap")?.textContent;
-    const col2 = cols[1]?.querySelector(".help-cap")?.textContent;
-    expect(col1).toBe("Filters");
-    expect(col2).toBe("Highlights");
+    expect(cols.length).toBe(4);
+    const colCaps = Array.from(cols ?? []).map(
+      (el) => el.querySelector(".help-cap")?.textContent,
+    );
+    expect(colCaps).toEqual(["Filters", "Highlights", "Pinned", "Time ranges"]);
+    // Time ranges column also carries the System block below it
+    const lastColCaps = Array.from(cols[3]?.querySelectorAll(".help-cap") ?? []).map(
+      (el) => el.textContent,
+    );
+    expect(lastColCaps).toEqual(["Time ranges", "System"]);
     // Simple query and Hotkeys live in the full-width footer bands
     const feet = container.querySelectorAll(".help-foot");
     expect(feet.length).toBe(2);
@@ -51,5 +56,7 @@ describe("HelpPop (§13.3, c5h)", () => {
       .map((el) => el.querySelector(".help-cap")?.textContent)
       .join(",");
     expect(footCaps).toBe("Simple query,Hotkeys");
+    // hotkeys flow in two columns (the shared .help-grid)
+    expect(container.querySelector(".help-foot .help-grid")).not.toBeNull();
   });
 });
